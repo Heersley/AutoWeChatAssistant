@@ -25,7 +25,7 @@
 ### 1. 获取代码
 
 ```bash
-git clone <仓库地址>
+git clone https://github.com/Heersley/AutoWeChatAssistant
 cd AutoWeChat
 ```
 
