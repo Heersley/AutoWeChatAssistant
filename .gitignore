@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+config.json
+profiles.json
+contacts.db
+contacts.db-wal
+contacts.db-shm
+AutoWeChat_Server.zip
+uia_dump.txt
+*.log
+*.tmp

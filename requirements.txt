@@ -1,0 +1,2 @@
+openai==2.54.0
+uiautomation==2.0.29
