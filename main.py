@@ -45,7 +45,12 @@ def readConfig():
     for name in ("whitelistEnabled", "blacklistEnabled"):
         if not isinstance(config.get(name), bool):
             raise ValueError(f"{name} 必须是 true 或 false。")
-    for name, default in (("onlyWhenPcIdle", False), ("replyExistingUnread", True), ("enableVision", True)):
+    for name, default in (
+        ("onlyWhenPcIdle", False),
+        ("replyExistingUnread", True),
+        ("enableVision", True),
+        ("enableVisualSummary", False),
+    ):
         value = config.get(name, default)
         if not isinstance(value, bool):
             raise ValueError(f"{name} 必须是 true 或 false。")
@@ -87,11 +92,11 @@ def readConfig():
     if not isinstance(syncBranch, str) or not syncBranch.strip():
         raise ValueError("profileSyncBranch 必须是非空字符串。")
     config["profileSyncBranch"] = syncBranch.strip()
-    scrollPages = config.get("sessionScrollPages", 2)
+    scrollPages = config.get("sessionScrollPages", 0)
     if type(scrollPages) is not int or not 0 <= scrollPages <= 10:
         raise ValueError("sessionScrollPages 必须是 0 至 10 的整数。")
     config["sessionScrollPages"] = scrollPages
-    scrollInterval = config.get("sessionScrollInterval", 8)
+    scrollInterval = config.get("sessionScrollInterval", 30)
     if type(scrollInterval) not in (float, int) or not 1 <= scrollInterval <= 300 or not math.isfinite(scrollInterval):
         raise ValueError("sessionScrollInterval 的取值范围是 1 至 300。")
     config["sessionScrollInterval"] = scrollInterval

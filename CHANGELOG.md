@@ -59,6 +59,13 @@
   - **标题栏二次核验**（[visual_adapter.py](visual_adapter.py)）：对未登记在 `privateChats` 的会话，首次打开后通过 `_verifyChatKindFromTitleBar()` 检查聊天窗口顶部标题栏是否带有 `(人数)` 括号，一旦确认为白名单外群聊立即缓存并拦截，后续不再打开。
   - **个人 `@` vs `@所有人` 严格核验**（[visual_adapter.py](visual_adapter.py)、[uia_adapter.py](uia_adapter.py)、[test_wechat.py](test_wechat.py)）：白名单内非免 `@` 群聊预览含 `@所有人` 直接跳过；打开后在视觉模式下新增 `_verifyPersonalMention()` 严格确认截图中不含 `@所有人` 且明确 `@` 了个人群昵称才放行回复。
 
+### 8. 大幅降低视觉模式与多轮对话 API 消耗（省流优化）
+- **背景**：视觉模式下此前按整行像素（含底部预览与右侧时间）缓存会话行，导致非白名单活跃群每来新消息都会重复触发识图 API；此外默认 `contextLimit: 200`、二次发图摘要以及发送前逐行扫图放大了 Token 与调用次数。
+- **改动**：
+  - **左上角名字墨迹指纹 + 0-API 快滤**（[visual_adapter.py](visual_adapter.py)）：新增 `_titleFingerprint()` 仅提取会话行左上角会话名称文字墨迹（自动排除红点角标、底部预览、右侧时间与选中底色，抗上下换位与宽红点 `99+` 溢出）；`titleIdentityCache` 命中后，对非白名单群、系统会话、免 `@` 群无红字 `[有人@我]`、及 2 分钟手机监测中的会话直接 **0 次 API 跳过**。
+  - **0-API 发送找行 & 抗位移己方气泡缓存**（[visual_adapter.py](visual_adapter.py)）：`_findConversationInCurrentPage()` 优先通过 `titleIdentityCache` 0-API 定位目标会话并跳过已知他人行；`_extractLatestSelfBubble()` 新增 4x4 视觉特征与尺寸比对，气泡上移后仍 0-API 命中；同窗口尺寸锁稳左侧栏几何参数防止 1~2px 抖动击穿缓存；`findUnreadRows()` 将 `[有人@我]` 红字区严格限定在下半行预览区防止宽红点误触发。
+  - **上下文与默认配置瘦身**（[config.example.json](config.example.json)、[main.py](main.py)、[core.py](core.py)）：`contextLimit` 默认调整为 `20`；新增 `enableVisualSummary` 开关（默认 `false`，直接存干净预览不二次发图）；`sessionScrollPages` 默认调整为 `0`（`sessionScrollInterval` 默认 `30` 秒）。
+
 ### 涉及文件
 - [wechat.py](wechat.py)
 - [memory_db.py](memory_db.py)

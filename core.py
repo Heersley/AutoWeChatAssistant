@@ -680,9 +680,10 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
                     convHistory = getHistory(name)
                     contents = [systemMessageFor(name), *convHistory, currentUser]
                     replyTask = asyncio.create_task(requestReply(client, config, contents, epochGuard))
+                    summaryEnabled = bool(config.get("enableVisualSummary", False))
                     summaryTask = (
                         asyncio.create_task(summarizeVisualBatch(client, config, picked, fallbackUserText, epochGuard))
-                        if picked and batch.needsSummary
+                        if summaryEnabled and picked and batch.needsSummary
                         else None
                     )
                     state.pending = PendingReply(

@@ -89,6 +89,7 @@ class RedRow:
     badgeY: int
     hasRedMention: bool
     rowHash: str
+    titleHash: str = ""
 
 
 def _medianByte(values):
@@ -372,6 +373,71 @@ def _regionFingerprint(capture, x1, y1, x2, y2, step=4):
     return hashlib.md5(bytes(buf)).hexdigest()
 
 
+def _titleFingerprint(capture, layout, rowTop, rowBottom):
+    """仅对会话行左上角“会话名称”文字墨迹算抗位移指纹（排除红点角标、底部消息预览、右侧时间与选中底色）。"""
+    scale = layout.scale
+    rowH = max(layout.rowH, rowBottom - rowTop)
+    x1 = max(layout.sessionLeft + int(74 * scale), layout.badgeX2 + int(6 * scale))
+    x2 = min(capture.width, layout.splitterX - int(66 * scale))
+    y1 = max(0, int(rowTop + rowH * 0.10))
+    y2 = min(capture.height, int(rowTop + rowH * 0.48))
+    if x2 - x1 < int(14 * scale) or y2 - y1 < int(10 * scale):
+        return ""
+
+    pixels, w = capture.pixels, capture.width
+    bgB, bgG, bgR = [], [], []
+    stepBg = max(2, int(4 * scale))
+    for y in (y1, max(y1, y2 - 1)):
+        row = y * w * 4
+        for x in range(x1, x2, stepBg):
+            off = row + x * 4
+            bgB.append(pixels[off])
+            bgG.append(pixels[off + 1])
+            bgR.append(pixels[off + 2])
+    if not bgB:
+        return ""
+    refB, refG, refR = _medianByte(bgB), _medianByte(bgG), _medianByte(bgR)
+
+    stepScan = max(1, int(scale))
+    minX, minY, maxX, maxY = x2, y2, x1, y1
+    inkHits = 0
+    for y in range(y1, y2, stepScan):
+        row = y * w * 4
+        for x in range(x1, x2, stepScan):
+            off = row + x * 4
+            b, g, r = pixels[off], pixels[off + 1], pixels[off + 2]
+            if _isWechatBadgeRed(b, g, r):
+                continue
+            if abs(b - refB) + abs(g - refG) + abs(r - refR) > 30:
+                inkHits += 1
+                if x < minX:
+                    minX = x
+                if x > maxX:
+                    maxX = x
+                if y < minY:
+                    minY = y
+                if y > maxY:
+                    maxY = y
+    if inkHits < 6 or (maxX - minX) < int(4 * scale) or (maxY - minY) < int(4 * scale):
+        return ""
+
+    stepHash = max(1, int(2 * scale))
+    bw = (maxX - minX) // stepHash
+    bh = (maxY - minY) // stepHash
+    buf = bytearray([bw & 0xFF, bh & 0xFF])
+    for y in range(minY, maxY + 1, stepHash):
+        row = y * w * 4
+        for x in range(minX, maxX + 1, stepHash):
+            off = row + x * 4
+            b, g, r = pixels[off], pixels[off + 1], pixels[off + 2]
+            if _isWechatBadgeRed(b, g, r):
+                buf.append(0)
+                continue
+            diff = abs(b - refB) + abs(g - refG) + abs(r - refR)
+            buf.append(0 if diff < 28 else (1 if diff < 85 else 2))
+    return hashlib.md5(bytes(buf)).hexdigest()
+
+
 def findUnreadRows(capture, layout):
     """在会话列表头像右上角扫描微信红色未读角标（#FA5151），返回 RedRow 列表。"""
     scale = layout.scale
@@ -413,10 +479,10 @@ def findUnreadRows(capture, layout):
         rowBottom = min(layout.oy + layout.ch, rowTop + rowH)
         if rowBottom - rowTop < minRowH:
             continue
-        # 检查预览文字区是否有红色（[有人@我]）
-        mx1 = max(layout.sessionLeft + int(56 * scale), layout.badgeX2 - int(4 * scale))
+        # 检查预览文字区是否有红色（[有人@我]），严格限定下半行预览区避免被宽红点（如 99+）误触发
+        mx1 = max(layout.sessionLeft + int(68 * scale), layout.badgeX2 + int(4 * scale))
         mx2 = layout.splitterX - int(8 * scale)
-        my1 = rowTop + int(rowH * 0.38)
+        my1 = rowTop + int(rowH * 0.48)
         my2 = rowBottom - int(6 * scale)
         mentionHits = 0
         for y in range(my1, my2, 2):
@@ -437,7 +503,8 @@ def findUnreadRows(capture, layout):
             rowBottom - int(6 * scale),
             step=max(3, int(4 * scale)),
         )
-        rows.append(RedRow(rowTop, rowBottom, (rowTop + rowBottom) // 2, badgeY, mentionHits >= 4, rowHash))
+        titleHash = _titleFingerprint(capture, layout, rowTop, rowBottom)
+        rows.append(RedRow(rowTop, rowBottom, (rowTop + rowBottom) // 2, badgeY, mentionHits >= 4, rowHash, titleHash))
     return rows
 
 
@@ -539,8 +606,8 @@ class VisualWeChatAdapter:
         self.allows = chatFilter(config)
         self.alwaysReplyGroups = set(config.get("alwaysReplyGroups", ()))
         self.replyExistingUnread = bool(config.get("replyExistingUnread", True))
-        self.scrollPages = int(config.get("sessionScrollPages", 2))
-        self.scrollInterval = float(config.get("sessionScrollInterval", 8))
+        self.scrollPages = int(config.get("sessionScrollPages", 0))
+        self.scrollInterval = float(config.get("sessionScrollInterval", 30))
         self.phoneWatchSeconds = float(config.get("phoneWatchSeconds", 120))
         self.groupNames = set(config["groupChats"]) | set(config.get("groupNicknames", {})) | self.alwaysReplyGroups
         self.privateNames = set(config["privateChats"])
@@ -563,11 +630,14 @@ class VisualWeChatAdapter:
         self._nextScrollScan = 0.0
         self.skippedHashes = set()
         self.rowMetaCache = {}
+        self.titleIdentityCache = {}
+        self._gridCache = {}
         self.verifiedChatKind = {}
         self.detectedGroupNames = set()
         self.lastMsgHash = {}
         self.lastSelfHash = {}
         self.lastBotSelfHash = {}
+        self.lastBotSelfSig = {}
         self._selfBubbleTextCache = {}
         self.lastBotReply = {}
         self.acknowledgedSelf = {}
@@ -666,6 +736,21 @@ class VisualWeChatAdapter:
         self._lastStatus = "ok"
         ox, oy, cw, ch = clientOriginInCapture(handle, capture)
         layout = detectLayout(capture, ox, oy, cw, ch)
+        gridKey = (ox, oy, cw, ch, round(layout.scale, 2))
+        savedGrid = self._gridCache.get(gridKey)
+        if savedGrid is None:
+            if len(self._gridCache) > 8:
+                self._gridCache.clear()
+            self._gridCache[gridKey] = (
+                layout.sessionLeft, layout.sessionTop, layout.splitterX,
+                layout.rowH, layout.badgeX1, layout.badgeX2,
+            )
+        else:
+            # 同一窗口尺寸下锁稳左侧栏几何参数，避免 1~2px 浮动导致会话行缓存失效
+            (
+                layout.sessionLeft, layout.sessionTop, layout.splitterX,
+                layout.rowH, layout.badgeX1, layout.badgeX2,
+            ) = savedGrid
         return handle, capture, layout
 
     def _matchKnownName(self, rawName):
@@ -781,9 +866,15 @@ class VisualWeChatAdapter:
             kind = "group" if data.get("kind") == "group" else "friend"
 
         meta = {"name": name, "kind": kind, "unread": unreadBool, "mention": mention, "preview": preview}
-        if len(self.rowMetaCache) > 300:
-            self.rowMetaCache.clear()
+        if len(self.rowMetaCache) > 400:
+            for oldKey in list(self.rowMetaCache)[:100]:
+                self.rowMetaCache.pop(oldKey, None)
         self.rowMetaCache[row.rowHash] = meta
+        if row.titleHash:
+            if len(self.titleIdentityCache) > 600:
+                for oldKey in list(self.titleIdentityCache)[:100]:
+                    self.titleIdentityCache.pop(oldKey, None)
+            self.titleIdentityCache[row.titleHash] = {"name": name, "kind": kind}
         return meta
 
     def _verifyChatKindFromTitleBar(self, chatCap, chatLayout, name):
@@ -960,7 +1051,7 @@ class VisualWeChatAdapter:
         bubbleFp = _regionFingerprint(chatCap, x1, y1, x2, y2, step=max(2, int(3 * chatLayout.scale)))
         bubbleSig = computeAvatarSignature(chatCap, x1, y1, x2, y2)
 
-        # 命中本地缓存或机器人刚发出的气泡指纹时 0 次 VLM 调用
+        # 命中本地缓存、刚发出的气泡指纹或滚动后尺寸/视觉特征一致的己方气泡时 0 次 VLM 调用
         cached = self._selfBubbleTextCache.get(bubbleFp)
         if cached is not None:
             return cached, bubbleFp, bubbleSig
@@ -968,11 +1059,27 @@ class VisualWeChatAdapter:
         if botReply and bubbleFp == self.lastBotSelfHash.get(conversation):
             self._cacheSelfBubbleText(bubbleFp, botReply)
             return botReply, bubbleFp, bubbleSig
+        savedSigInfo = self.lastBotSelfSig.get(conversation)
+        if botReply and savedSigInfo is not None and bubbleSig is not None:
+            savedSig, sw, sh = savedSigInfo
+            if (
+                abs((x2 - x1) - sw) <= 6
+                and abs((y2 - y1) - sh) <= 6
+                and avatarDistance(bubbleSig, savedSig) <= 8.0
+            ):
+                self.lastBotSelfHash[conversation] = bubbleFp
+                self._cacheSelfBubbleText(bubbleFp, botReply)
+                return botReply, bubbleFp, bubbleSig
+        ack = self.acknowledgedSelf.get(conversation)
+        if ack is not None and ack[1] and ack[1] == bubbleFp:
+            return ack[0], bubbleFp, bubbleSig
 
         bubblePng, _ = cropCapturePng(chatCap, x1, y1, x2, y2, maxSide=512)
         text = self._readSelfBubbleText(bubblePng)
         if text:
             self._cacheSelfBubbleText(bubbleFp, text)
+            if botReply and sameMessageText(text, botReply) and bubbleSig is not None:
+                self.lastBotSelfSig[conversation] = (bubbleSig, x2 - x1, y2 - y1)
         return text, bubbleFp, bubbleSig
 
     def _cacheSelfBubbleText(self, bubbleFp, text):
@@ -1145,6 +1252,7 @@ class VisualWeChatAdapter:
                     rBot - int(6 * scale),
                     step=max(3, int(4 * scale)),
                 ),
+                _titleFingerprint(capture, layout, rTop, rBot),
             )
             meta = self._identifyRow(capture, layout, row)
             if meta and meta["name"] in systemChats:
@@ -1316,6 +1424,19 @@ class VisualWeChatAdapter:
                 break
             if row.rowHash in self.skippedHashes:
                 continue
+            # 0-API 名字墨迹快滤：已认过名字的非白名单群、系统会话、免@群无红字@我或监测中会话直接跳过
+            if row.titleHash:
+                known = self.titleIdentityCache.get(row.titleHash)
+                if known is not None:
+                    kName, kKind = known["name"], known["kind"]
+                    if kName in self.phoneWatches:
+                        continue
+                    if not self.allows(kName) or not scanAllowed(kName) or not self.allows(kName, kKind):
+                        self.skippedHashes.add(row.rowHash)
+                        continue
+                    if kKind == "group" and kName not in self.alwaysReplyGroups and not row.hasRedMention:
+                        self.skippedHashes.add(row.rowHash)
+                        continue
             meta = self._identifyRow(capture, layout, row)
             if meta is None:
                 continue
@@ -1362,6 +1483,8 @@ class VisualWeChatAdapter:
                 if actualKind == "group":
                     kind = "group"
                     self.rowMetaCache.pop(row.rowHash, None)
+                    if row.titleHash:
+                        self.titleIdentityCache[row.titleHash] = {"name": name, "kind": "group"}
                     if not self.allows(name, "group"):
                         log(f"视觉二次拦截：「{name}」标题栏显示为白名单外群聊，已跳过。")
                         self.skippedHashes.add(row.rowHash)
@@ -1551,7 +1674,8 @@ class VisualWeChatAdapter:
             rowBottom - int(6 * scale),
             step=max(3, int(4 * scale)),
         )
-        return RedRow(rowTop, rowBottom, (rowTop + rowBottom) // 2, rowTop + badgeOffsetY, False, rowHash)
+        titleHash = _titleFingerprint(capture, layout, rowTop, rowBottom)
+        return RedRow(rowTop, rowBottom, (rowTop + rowBottom) // 2, rowTop + badgeOffsetY, False, rowHash, titleHash)
 
     def _findConversationInCurrentPage(self, capture, layout, conversation, useSavedHint=True):
         scale = layout.scale
@@ -1579,8 +1703,21 @@ class VisualWeChatAdapter:
             addCandidate(y)
             y += rowH
 
-        for y in candidates:
-            row = self._makeRowAt(capture, layout, y)
+        rows = [self._makeRowAt(capture, layout, y) for y in candidates]
+
+        # 第 1 遍：仅靠本地名字墨迹缓存 0-API 定位目标会话
+        for row in rows:
+            known = self.titleIdentityCache.get(row.titleHash) if row.titleHash else None
+            if known and known["name"] == conversation:
+                if useSavedHint:
+                    self.lastRowY[conversation] = row.rowCenterY
+                return row.rowCenterY
+
+        # 第 2 遍：仅对尚未认识的未知行调识图 API，跳过已确认属于其他人的行
+        for row in rows:
+            known = self.titleIdentityCache.get(row.titleHash) if row.titleHash else None
+            if known and known["name"] != conversation:
+                continue
             meta = self._identifyRow(capture, layout, row)
             if meta and meta["name"] == conversation:
                 if useSavedHint:
@@ -1735,8 +1872,15 @@ class VisualWeChatAdapter:
                     sentFp = _regionFingerprint(
                         afterCap, *sentBox, step=max(2, int(3 * afterLayout.scale))
                     )
+                    sentSig = computeAvatarSignature(afterCap, *sentBox)
                     self.lastBotSelfHash[conversation] = sentFp
                     self.lastSelfHash[conversation] = sentFp
+                    if sentSig is not None:
+                        self.lastBotSelfSig[conversation] = (
+                            sentSig,
+                            sentBox[2] - sentBox[0],
+                            sentBox[3] - sentBox[1],
+                        )
                     self._cacheSelfBubbleText(sentFp, cleaned)
                 nowMono = time.monotonic()
                 self.botSentAt[conversation] = nowMono
