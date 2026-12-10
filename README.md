@@ -8,9 +8,9 @@
 - **多模态看图回复**：支持自动裁剪对方发送的图片与动画表情包，发送给支持视觉的模型理解并自然回复。
 - **按人定制档案 + 持久记忆**：使用本机 SQLite（`contacts.db`）持久化会话历史，并内置本地网页管理界面（`manage_db.py`），可为不同好友/群聊配置关系、专属语气与禁忌。
 - **防误回与防打扰机制**：
-  - 通过窗口截图分析左右头像与己方气泡，避免回复自己或机器人发出的消息。
-  - 自动检测电脑端微信操作与手机端查看/回复活动，发现本人接管后立即暂停自动回复并进入冷却。
-  - 支持连续消息缓冲合并、随机发送延迟、黑白名单与群聊 `@我` 触发控制。
+  - 通过窗口截图分析左右头像与己方气泡，结合群聊头像聚类区分不同发送者，避免回复自己或机器人发出的消息，也不会混并不同群成员的发言。
+  - 支持单会话手机在线监测（对照上一句助手回复，默认 120 秒监测窗口，仅暂停当前会话不误杀其他队列）及电脑端微信操作自动避让。
+  - 支持连续消息缓冲合并、会话列表向下滚动巡检、随机发送延迟、黑白名单与严格的群聊个人 `@我` / `@所有人` 过滤。
 - **极简依赖**：仅依赖 `openai` 与 `uiautomation`，无额外 OCR/CV 大型依赖。
 
 ## 环境要求
@@ -85,6 +85,8 @@ cd AutoWeChatAssistant
 | `replyExistingUnread` | 接管开始时是否一并处理已有未读消息 | `true` |
 | `enableVision` | UIA 模式下是否自动识别图片与表情包 | `true` |
 | `idleSeconds` / `bufferSeconds` | 本人操作微信后的冷却秒数 / 连续消息合并缓冲秒数 | `20` / `5` |
+| `phoneWatchSeconds` | 单会话检测到手机端人工发言后的暂停监测时长（秒，范围内有新发言自动续期） | `120` |
+| `sessionScrollPages` / `sessionScrollInterval` | 会话列表向下滚动巡检最大页数（`0` 关闭）与巡检间隔秒数 | `2` / `8` |
 | `contextLimit` / `maxRepliesPerIdle` | 单会话上下文条数上限 / 单次空闲周期回复上限 | `200` / `1000` |
 | `minSendDelay` / `maxSendDelay` | 生成回复后随机等待秒数区间（1.5 ~ 3） | `1.5` / `3` |
 | `profileSyncSeconds` | 可选私有 Git 仓库定时同步 `profiles.json` 的间隔秒数，`0` 为关闭 | `0` |
@@ -158,6 +160,7 @@ AutoWeChat/
 ├── wake_uia.py             # UIA 无障碍树唤醒工具
 ├── config.example.json     # 配置文件模板
 ├── profiles.example.json   # 人物档案模板
+├── CHANGELOG.md            # 变更日志
 ├── requirements.txt        # Python 依赖
 ├── setup_server.ps1        # 一键环境安装脚本
 ├── update_code.ps1         # 一键拉取更新脚本

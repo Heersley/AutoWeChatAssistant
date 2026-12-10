@@ -292,7 +292,9 @@ def cmdVisual(config):
     scale = layout.scale
     print(
         f"截图成功：source={capture.source} {capture.width}x{capture.height} scale={scale:g} "
-        f"| splitterX={layout.splitterX} msgTopY={layout.msgTopY} inputTopY={layout.inputTopY} "
+        f"| sessionLeft={layout.sessionLeft} sessionTop={layout.sessionTop} splitterX={layout.splitterX} "
+        f"rowH={layout.rowH} badgeX=({layout.badgeX1},{layout.badgeX2}) "
+        f"| msgTopY={layout.msgTopY} inputTopY={layout.inputTopY} "
         f"| inputClick=({layout.splitterX + int(120 * scale)},{layout.inputTopY + int(34 * scale)})"
     )
     parkY = adapter._ensureParkY(capture, layout)
@@ -310,6 +312,8 @@ def cmdVisual(config):
                 decision = "跳过(不在接管范围)"
             elif kind == "group" and name not in adapter.alwaysReplyGroups and not mention:
                 decision = "跳过(群聊未@我)"
+            elif kind == "group" and name not in adapter.alwaysReplyGroups and ("@所有人" in meta.get("preview", "") or "＠所有人" in meta.get("preview", "")):
+                decision = "跳过(群聊@所有人)"
             else:
                 decision = "会接管回复"
         print(f"  #{idx} y={row.rowCenterY} redMention={row.hasRedMention} -> {meta} | {decision}")

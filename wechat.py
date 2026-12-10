@@ -149,11 +149,12 @@ GWL_EXSTYLE, WS_EX_NOACTIVATE = -20, 0x08000000
 LSFW_LOCK, LSFW_UNLOCK = 1, 2
 WM_CLOSE, WM_KEYDOWN, WM_KEYUP, VK_RETURN = 0x0010, 0x0100, 0x0101, 0x0D
 WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON = 0x0201, 0x0202, 0x0203, 0x0001
+WM_MOUSEWHEEL = 0x020A
 SPI_GETSCREENREADER, SPI_SETSCREENREADER, SPIF_SENDCHANGE = 0x0046, 0x0047, 0x0002
 PW_RENDERFULLCONTENT, SRCCOPY, BI_RGB, DIB_RGB_COLORS = 2, 0x00CC0020, 0, 0
 CF_UNICODETEXT, GMEM_MOVEABLE = 13, 0x0002
 INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
-MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
+MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_WHEEL = 0x0002, 0x0004, 0x0800
 KEYEVENTF_KEYUP, VK_CONTROL, VK_V = 0x0002, 0x11, 0x56
 MainTitles = {"微信", "Weixin", "WeChat"}
 
@@ -518,6 +519,34 @@ def clickScreen(screenX, screenY):
     time.sleep(0.08)
 
 
+def wheelScreen(screenX, screenY, delta):
+    """移动光标并发送滚轮事件（delta < 0 向下滚动，delta > 0 向上滚动）。"""
+    user32.SetCursorPos(int(screenX), int(screenY))
+    time.sleep(0.03)
+    event = WinInput(
+        type=INPUT_MOUSE,
+        union=_InputUnion(mi=MouseInput(mouseData=int(delta) & 0xFFFFFFFF, dwFlags=MOUSEEVENTF_WHEEL)),
+    )
+    user32.SendInput(1, ct.byref(event), ct.sizeof(WinInput))
+    time.sleep(0.12)
+
+
+def postWheel(handle, screenX, screenY, delta, toChild=False):
+    """向窗口静默投递滚轮消息（不移动光标、不刷新 GetLastInputInfo）。"""
+    if not handle:
+        return False
+    target = handle
+    if toChild:
+        point = Point(int(screenX), int(screenY))
+        if user32.ScreenToClient(handle, ct.byref(point)):
+            child = user32.ChildWindowFromPoint(handle, point)
+            if child and child != handle:
+                target = child
+    wparam = (int(delta) & 0xFFFF) << 16
+    lparam = (int(screenX) & 0xFFFF) | ((int(screenY) & 0xFFFF) << 16)
+    return bool(user32.PostMessageW(target, WM_MOUSEWHEEL, wparam, lparam))
+
+
 def sendCtrlV():
     events = (WinInput * 4)(
         _sendKeyEvent(VK_CONTROL, False),
@@ -814,6 +843,190 @@ def classifyMessageRow(capture, itemRect, listRect=None):
     if greenRatio >= 0.04 and leftDiff < 0.08:
         return "self", stats
     return "unknown", stats
+
+
+def computeAvatarSignature(capture, x1, y1, x2, y2):
+    """对头像矩形内部区域计算 4x4 网格 RGB 均值特征（48 元整数元组），抗轻微位移与圆角背景干扰。"""
+    if capture is None:
+        return None
+    x1, y1 = max(0, int(x1)), max(0, int(y1))
+    x2, y2 = min(capture.width, int(x2)), min(capture.height, int(y2))
+    w, h = x2 - x1, y2 - y1
+    if w < 12 or h < 12:
+        return None
+    # 向内收缩 12% 以排除圆角和边缘抗锯齿背景
+    padX, padY = max(1, w // 8), max(1, h // 8)
+    ix1, iy1 = x1 + padX, y1 + padY
+    ix2, iy2 = x2 - padX, y2 - padY
+    iw, ih = ix2 - ix1, iy2 - iy1
+    if iw < 8 or ih < 8:
+        ix1, iy1, ix2, iy2, iw, ih = x1, y1, x2, y2, w, h
+
+    pixels, winW = capture.pixels, capture.width
+    sig = []
+    for gy in range(4):
+        cy1 = iy1 + (ih * gy) // 4
+        cy2 = max(cy1 + 1, iy1 + (ih * (gy + 1)) // 4)
+        for gx in range(4):
+            cx1 = ix1 + (iw * gx) // 4
+            cx2 = max(cx1 + 1, ix1 + (iw * (gx + 1)) // 4)
+            stepX = max(1, (cx2 - cx1) // 4)
+            stepY = max(1, (cy2 - cy1) // 4)
+            sr = sg = sb = cnt = 0
+            for y in range(cy1, cy2, stepY):
+                row = y * winW * 4
+                for x in range(cx1, cx2, stepX):
+                    off = row + x * 4
+                    sb += pixels[off]
+                    sg += pixels[off + 1]
+                    sr += pixels[off + 2]
+                    cnt += 1
+            if cnt == 0:
+                return None
+            sig.extend((sr // cnt, sg // cnt, sb // cnt))
+    return tuple(sig)
+
+
+def avatarDistance(sigA, sigB):
+    """计算两个 4x4 头像特征的平均单通道 L1 距离（0..255）。"""
+    if not sigA or not sigB or len(sigA) != len(sigB):
+        return 255.0
+    return sum(abs(a - b) for a, b in zip(sigA, sigB)) / len(sigA)
+
+
+def extractLaneAvatarSignature(capture, laneX1, laneX2, y1, y2, bgColor=None):
+    """在指定头像通道矩形内定位头像紧包围盒并计算头像特征。"""
+    if capture is None:
+        return None
+    x1, y1 = max(0, int(laneX1)), max(0, int(y1))
+    x2, y2 = min(capture.width, int(laneX2)), min(capture.height, int(y2))
+    if x2 - x1 < 12 or y2 - y1 < 12:
+        return None
+    if bgColor is None:
+        bgX = max(0, x1 - 4)
+        bgB, bgG, bgR = [], [], []
+        stepBg = max(1, (y2 - y1) // 8)
+        for y in range(y1, y2, stepBg):
+            b, g, r = capture.pixel(bgX, y)
+            bgB.append(b)
+            bgG.append(g)
+            bgR.append(r)
+        if not bgB:
+            return None
+        refB, refG, refR = _median(bgB), _median(bgG), _median(bgR)
+    else:
+        refB, refG, refR = bgColor
+
+    pixels, winW = capture.pixels, capture.width
+    step = max(1, int(2 * capture.scale))
+    minX, minY, maxX, maxY = x2, y2, x1, y1
+    hits = 0
+    for y in range(y1, y2, step):
+        row = y * winW * 4
+        for x in range(x1, x2, step):
+            off = row + x * 4
+            if abs(pixels[off] - refB) + abs(pixels[off + 1] - refG) + abs(pixels[off + 2] - refR) > 24:
+                hits += 1
+                if x < minX:
+                    minX = x
+                if x > maxX:
+                    maxX = x
+                if y < minY:
+                    minY = y
+                if y > maxY:
+                    maxY = y
+    if hits < 8 or (maxX - minX) < 12 or (maxY - minY) < 12:
+        return None
+    return computeAvatarSignature(capture, minX, minY, maxX + 1, maxY + 1)
+
+
+def extractRowAvatarSignature(capture, itemRect, listRect=None, direction="other"):
+    """从 UIA 消息行截图中提取头像特征，用于区分群聊中不同发送者。"""
+    if capture is None or itemRect is None:
+        return None
+    scale = capture.scale
+    left = itemRect.left - capture.left
+    top = itemRect.top - capture.top
+    right = itemRect.right - capture.left
+    bottom = itemRect.bottom - capture.top
+    if listRect is not None:
+        left = max(left, listRect.left - capture.left)
+        top = max(top, listRect.top - capture.top)
+        right = min(right, listRect.right - capture.left)
+        bottom = min(bottom, listRect.bottom - capture.top)
+    left, top = max(0, left), max(0, top)
+    right, bottom = min(capture.width, right), min(capture.height, bottom)
+    if right - left < int(160 * scale) or bottom - top < int(20 * scale):
+        return None
+
+    bgX = min(right - 1, left + max(2, int(5 * scale)))
+    bgB, bgG, bgR = [], [], []
+    stepBg = max(1, (bottom - top) // 8)
+    for y in range(top + 2, bottom - 2, stepBg):
+        b, g, r = capture.pixel(bgX, y)
+        bgB.append(b)
+        bgG.append(g)
+        bgR.append(r)
+    if not bgB:
+        return None
+    bgColor = (_median(bgB), _median(bgG), _median(bgR))
+
+    rawTop = itemRect.top - capture.top
+    yStart = max(top + 1, rawTop + int(6 * scale))
+    yEnd = min(bottom - 1, rawTop + int(60 * scale))
+    if yEnd - yStart < int(16 * scale):
+        yStart, yEnd = top + 1, bottom - 1
+    inMin, inMax = int(14 * scale), int(72 * scale)
+    if direction == "self":
+        laneX1, laneX2 = right - inMax, right - inMin
+    else:
+        laneX1, laneX2 = left + inMin, left + inMax
+    return extractLaneAvatarSignature(capture, laneX1, laneX2, yStart, yEnd, bgColor=bgColor)
+
+
+class SenderTracker:
+    """基于头像视觉聚类 + 预览昵称绑定，为群聊中的不同发送者分配稳定 senderKey 与可读昵称。"""
+
+    def __init__(self, threshold=14.0, maxPerChat=60):
+        self.threshold = float(threshold)
+        self.maxPerChat = int(maxPerChat)
+        self._clusters = {}  # conversation -> list of dict(id, sig, name)
+        self._nextId = {}
+
+    def resolve(self, conversation, signature, hintName=""):
+        hint = (hintName or "").strip()
+        if signature is None:
+            return (f"name:{hint}" if hint else ""), hint
+        clusters = self._clusters.setdefault(conversation, [])
+        bestCluster = None
+        bestDist = self.threshold + 1.0
+        for cluster in clusters:
+            dist = avatarDistance(signature, cluster["sig"])
+            if dist <= self.threshold and dist < bestDist:
+                bestDist = dist
+                bestCluster = cluster
+        if bestCluster is not None:
+            if hint:
+                bestCluster["name"] = hint
+            return bestCluster["id"], bestCluster["name"]
+
+        idx = self._nextId.get(conversation, 0) + 1
+        self._nextId[conversation] = idx
+        senderId = f"avatar:{idx}"
+        entry = {"id": senderId, "sig": signature, "name": hint}
+        clusters.append(entry)
+        if len(clusters) > self.maxPerChat:
+            clusters.pop(0)
+        return senderId, hint
+
+    def bindName(self, conversation, senderId, name):
+        cleaned = (name or "").strip()
+        if not cleaned or not senderId:
+            return
+        for cluster in self._clusters.get(conversation, ()):
+            if cluster["id"] == senderId:
+                cluster["name"] = cleaned
+                return
 
 
 def _pngChunk(chunkType, data):

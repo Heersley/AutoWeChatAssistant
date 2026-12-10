@@ -285,6 +285,23 @@ class MemoryDB:
                 (conversation, role, text, now),
             )
 
+    def appendTurn(self, conversation, userContent, assistantContent):
+        """在单个事务中成对写入用户消息与助手回复，避免半轮孤立记录。"""
+        userText = (userContent or "").strip()
+        replyText = (assistantContent or "").strip()
+        if not conversation or not userText or not replyText:
+            return
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO messages (conversation, role, content, created_at) VALUES (?, ?, ?, ?)",
+                (conversation, "user", userText, now),
+            )
+            conn.execute(
+                "INSERT INTO messages (conversation, role, content, created_at) VALUES (?, ?, ?, ?)",
+                (conversation, "assistant", replyText, now),
+            )
+
     def recentMessages(self, conversation, limit=30):
         with self._connect() as conn:
             rows = conn.execute(
@@ -305,6 +322,23 @@ class MemoryDB:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM messages WHERE conversation = ?", (conversation,))
             return cur.rowcount
+
+    def latestAssistantMessages(self):
+        """返回每个会话中助手（assistant）最近一条成功发出的回复 {conversation: content}。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.conversation, m.content
+                FROM messages m
+                INNER JOIN (
+                    SELECT conversation, MAX(id) AS max_id
+                    FROM messages
+                    WHERE role = 'assistant'
+                    GROUP BY conversation
+                ) latest ON m.id = latest.max_id
+                """
+            ).fetchall()
+        return {row["conversation"]: row["content"] for row in rows}
 
 
 # ---------- Git 静默同步（供本机推送 & 服务器后台拉取） ----------

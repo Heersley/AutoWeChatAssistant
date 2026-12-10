@@ -87,6 +87,18 @@ def readConfig():
     if not isinstance(syncBranch, str) or not syncBranch.strip():
         raise ValueError("profileSyncBranch 必须是非空字符串。")
     config["profileSyncBranch"] = syncBranch.strip()
+    scrollPages = config.get("sessionScrollPages", 2)
+    if type(scrollPages) is not int or not 0 <= scrollPages <= 10:
+        raise ValueError("sessionScrollPages 必须是 0 至 10 的整数。")
+    config["sessionScrollPages"] = scrollPages
+    scrollInterval = config.get("sessionScrollInterval", 8)
+    if type(scrollInterval) not in (float, int) or not 1 <= scrollInterval <= 300 or not math.isfinite(scrollInterval):
+        raise ValueError("sessionScrollInterval 的取值范围是 1 至 300。")
+    config["sessionScrollInterval"] = scrollInterval
+    phoneWatch = config.get("phoneWatchSeconds", 120)
+    if type(phoneWatch) not in (float, int) or not 10 <= phoneWatch <= 3600 or not math.isfinite(phoneWatch):
+        raise ValueError("phoneWatchSeconds 的取值范围是 10 至 3600。")
+    config["phoneWatchSeconds"] = phoneWatch
     return config
 
 
