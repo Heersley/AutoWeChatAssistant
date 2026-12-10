@@ -26,7 +26,7 @@
 
 ```bash
 git clone https://github.com/Heersley/AutoWeChatAssistant
-cd AutoWeChat
+cd AutoWeChatAssistant
 ```
 
 ### 2. 配置环境
