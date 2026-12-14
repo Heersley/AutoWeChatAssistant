@@ -66,6 +66,10 @@ class WinInput(ct.Structure):
 user32.EnumWindows.argtypes = (windowCallback, win.LPARAM)
 user32.ShowWindow.argtypes = (win.HWND, ct.c_int)
 user32.PostMessageW.argtypes = (win.HWND, win.UINT, win.WPARAM, win.LPARAM)
+user32.SendMessageTimeoutW.argtypes = (
+    win.HWND, win.UINT, win.WPARAM, win.LPARAM, win.UINT, win.UINT, ct.POINTER(ct.c_size_t)
+)
+user32.SendMessageTimeoutW.restype = win.LPARAM
 user32.GetWindowTextW.argtypes = (win.HWND, win.LPWSTR, ct.c_int)
 user32.SystemParametersInfoW.argtypes = (win.UINT, win.UINT, ct.c_void_p, win.UINT)
 user32.GetWindowThreadProcessId.argtypes = (win.HWND, ct.POINTER(win.DWORD))
@@ -155,7 +159,7 @@ PW_RENDERFULLCONTENT, SRCCOPY, BI_RGB, DIB_RGB_COLORS = 2, 0x00CC0020, 0, 0
 CF_UNICODETEXT, GMEM_MOVEABLE = 13, 0x0002
 INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_WHEEL = 0x0002, 0x0004, 0x0800
-KEYEVENTF_KEYUP, VK_CONTROL, VK_V = 0x0002, 0x11, 0x56
+KEYEVENTF_KEYUP, VK_BACK, VK_CONTROL, VK_A, VK_V = 0x0002, 0x08, 0x11, 0x41, 0x56
 MainTitles = {"微信", "Weixin", "WeChat"}
 
 
@@ -261,6 +265,10 @@ def getCursorPos():
     return 0, 0
 
 
+def setCursorPos(screenX, screenY):
+    return bool(user32.SetCursorPos(int(screenX), int(screenY)))
+
+
 def isCursorOverWechat(pos=None):
     x, y = pos if pos is not None else getCursorPos()
     hwnd = user32.WindowFromPoint(Point(x, y))
@@ -335,6 +343,20 @@ def screenReaderOn():
 def enableScreenReader():
     """打开系统“屏幕阅读器”标志（到注销为止）。微信 4.x 启动时检测到它才会暴露控件树。"""
     return bool(user32.SystemParametersInfoW(SPI_SETSCREENREADER, 1, None, SPIF_SENDCHANGE))
+
+
+def pokeWechatUia():
+    """向已运行的微信 4.x Qt 顶层窗口发送 WM_GETOBJECT，尝试热唤醒 UIA 控件树。"""
+    WM_GETOBJECT, UIA_ROOT_OBJECT_ID, OBJID_CLIENT, SMTO_ABORTIFHUNG = 0x003D, -25, -4, 0x0002
+    for handle, windowClass, path in wechatWindows():
+        if not windowClass.startswith("Qt") or "TrayIcon" in windowClass:
+            continue
+        release = fileVersion(path)
+        if not release or release[0] != 4:
+            continue
+        res = ct.c_size_t(0)
+        for objId in (UIA_ROOT_OBJECT_ID, OBJID_CLIENT):
+            user32.SendMessageTimeoutW(handle, WM_GETOBJECT, 0, objId, SMTO_ABORTIFHUNG, 300, ct.byref(res))
 
 
 def restoreWindow(handle):
@@ -567,6 +589,20 @@ def sendEnterKey():
     time.sleep(0.08)
 
 
+def sendClearInput():
+    """发送 Ctrl+A + Backspace 清空当前获得焦点的输入框，防止中止发送后残留草稿。"""
+    events = (WinInput * 6)(
+        _sendKeyEvent(VK_CONTROL, False),
+        _sendKeyEvent(VK_A, False),
+        _sendKeyEvent(VK_A, True),
+        _sendKeyEvent(VK_CONTROL, True),
+        _sendKeyEvent(VK_BACK, False),
+        _sendKeyEvent(VK_BACK, True),
+    )
+    user32.SendInput(6, events, ct.sizeof(WinInput))
+    time.sleep(0.08)
+
+
 def cropCapturePng(capture, x1, y1, x2, y2, maxSide=768):
     """按窗口截图内部坐标裁剪矩形并编码为 data:image/png;base64,...。"""
     if capture is None:
@@ -680,19 +716,28 @@ class WindowCapture:
 
 
 def _hasContent(pixels, width, height):
-    """检查截图是否不全是纯黑或全零。"""
-    stepX, stepY = max(1, width // 16), max(1, height // 16)
+    """检查截图内部客户区是否不全是纯黑、全零或纯单色（防止硬件加速层黑屏被标题栏边框放行）。"""
+    x1, x2 = max(1, width // 8), max(2, width - width // 8)
+    y1, y2 = max(1, height // 8), max(2, height - height // 8)
+    stepX = max(1, (x2 - x1) // 16)
+    stepY = max(1, (y2 - y1) // 16)
     first = None
-    for y in range(stepY, height, stepY):
+    hasVariance = False
+    nonBlack = total = 0
+    for y in range(y1, y2, stepY):
         rowBase = y * width * 4
-        for x in range(stepX, width, stepX):
+        for x in range(x1, x2, stepX):
             off = rowBase + x * 4
-            rgb = (pixels[off], pixels[off + 1], pixels[off + 2])
+            b, g, r = pixels[off], pixels[off + 1], pixels[off + 2]
+            total += 1
+            if b + g + r > 15:
+                nonBlack += 1
+            rgb = (b, g, r)
             if first is None:
                 first = rgb
             elif rgb != first:
-                return True
-    return False
+                hasVariance = True
+    return bool(total and hasVariance and (nonBlack / total) >= 0.05)
 
 
 def captureWindow(handle):
@@ -842,6 +887,16 @@ def classifyMessageRow(capture, itemRect, listRect=None):
         return "other", stats
     if greenRatio >= 0.04 and leftDiff < 0.08:
         return "self", stats
+    # 超长消息顶部滚出消息列表上边界时头像被裁掉，按气泡左右停靠不对称性兜底判定
+    if listRect is not None and itemRect.top < listRect.top and midX2 > midX1 + int(120 * scale):
+        yStart, yEnd = top + 1, bottom - 1
+        span = min(int(110 * scale), (midX2 - midX1) // 2)
+        innerLeft = diffRatio(midX1, midX1 + span)
+        innerRight = diffRatio(midX2 - span, midX2)
+        if innerLeft >= 0.14 and rightDiff < 0.04 and innerLeft >= max(0.01, innerRight) * 1.8:
+            return "other", stats
+        if innerRight >= 0.14 and leftDiff < 0.04 and innerRight >= max(0.01, innerLeft) * 1.8:
+            return "self", stats
     return "unknown", stats
 
 

@@ -1,15 +1,16 @@
 """微信 4.x 免 UIA 纯视觉适配器（适用于 Windows Server 2022 等无法暴露 UIA 控件树的环境）。
 
-工作流程（零 UIA 依赖、零额外 OCR 包依赖）：
+工作流程（零 UIA 依赖）：
 1. 仅通过 Win32 定位微信 4.x 顶层窗口并截取画面（PrintWindow，失败回退 BitBlt）。
 2. 自动检测三栏边界（左侧导航栏、会话列表分隔线 splitterX、聊天标题底线 msgTopY、输入框顶线 inputTopY）。
 3. 本地纯像素扫描会话列表头像右上角的微信红点/数字角标（无新未读时 0 次 API 调用）。
-4. 仅对出现新红点（或像素变化）的会话行裁剪 3KB 小图，调一次 deepseek-flash 解析会话名与是否 [有人@我] 并缓存。
+4. 优先本地 OCR 识别会话行与聊天标题，低置信度回退视觉接口。
 5. 点击进入符合规则的会话，按左右头像通道精确区分对方消息（other）与己方消息（self），
-   截取尾部连续对方消息整块画面直接送给 deepseek-flash 多模态回复（文字、图片、表情包一并看懂）。
+   截取尾部连续对方消息整块画面送给配置的主模型生成回复。
 6. 通过剪贴板粘贴（Ctrl+V）+ 回车发送回复，完成后切回「文件传输助手」避免占用会话。
 """
 
+from difflib import SequenceMatcher
 import hashlib
 import itertools
 import json
@@ -18,20 +19,25 @@ import time
 from collections import deque
 from dataclasses import dataclass
 
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 
 from core import (
     Message,
     PhoneWatch,
+    apiBackoffSeconds,
+    apiExtraBody,
     chatFilter,
     extractPreviewSender,
+    formatApiError,
     getApiKey,
+    getBaseUrl,
     groupNickname,
     isGroupMention,
     log,
     sameMessageText,
     stripPreviewPrefix,
     systemChats,
+    transientApiError,
 )
 from wechat import (
     SenderTracker,
@@ -45,13 +51,17 @@ from wechat import (
     ensureWindowSize,
     extractLaneAvatarSignature,
     findWechatMainHandle,
+    getCursorPos,
+    isCursorOverWechat,
     isWindow,
     lastInput,
     postWheel,
     restoreWindow,
+    sendClearInput,
     sendCtrlV,
     sendEnterKey,
     setClipboardText,
+    setCursorPos,
     user32,
     wheelScreen,
 )
@@ -79,6 +89,7 @@ class Layout:
     rowH: int = 73
     badgeX1: int = 104
     badgeX2: int = 130
+    isServiceMenu: bool = False
 
 
 @dataclass
@@ -90,6 +101,7 @@ class RedRow:
     hasRedMention: bool
     rowHash: str
     titleHash: str = ""
+    badgeConfirmed: bool | None = None  # None 表示仅用于定位或停靠的普通行
 
 
 def _medianByte(values):
@@ -329,6 +341,17 @@ def detectLayout(capture, ox=0, oy=0, cw=None, ch=None):
                 if score > bestInScore:
                     bestInScore, bestInputY = score, y
 
+    # 若未检出常规聊天输入框分隔线，但在底部约 36~68px 处存在服务号/公众号底部菜单栏顶线，标记为服务号页面
+    isServiceMenu = False
+    if bestInScore == 0.0 and rx2 > rx1 + 40:
+        menuMin = max(oy + int(200 * scale), oy + ch - int(68 * scale))
+        menuMax = min(oy + ch - 16, oy + ch - int(36 * scale))
+        for y in range(menuMin, menuMax):
+            cons, diff, bgCons = _rowStats(capture, y, rx1, rx2, step=max(6, int(14 * scale)))
+            if cons >= 0.85 and bgCons >= 0.65 and diff >= 7.0:
+                isServiceMenu = True
+                break
+
     # 4) 检测右侧标题栏底部分隔线 msgTopY（群聊有公告条时可能稍低）
     msgTopY = oy + int(88 * scale)
     if rx2 > rx1 + 40:
@@ -342,7 +365,7 @@ def detectLayout(capture, ox=0, oy=0, cw=None, ch=None):
 
     return Layout(
         ox, oy, cw, ch, scale, sessionLeft, sessionTop, bestSplit, msgTopY, bestInputY,
-        rowH=rowH, badgeX1=badgeX1, badgeX2=badgeX2,
+        rowH=rowH, badgeX1=badgeX1, badgeX2=badgeX2, isServiceMenu=isServiceMenu,
     )
 
 
@@ -354,6 +377,23 @@ def _isWechatRed(b, g, r):
 def _isWechatBadgeRed(b, g, r):
     """微信未读角标精确底色（#FA5151 / #F85454 附近），排除普通红/橙/暗红色头像误判。"""
     return r >= 230 and 55 <= g <= 112 and 55 <= b <= 112 and abs(g - b) <= 20 and (r - g) >= 125
+
+
+def _fineRegionFingerprint(capture, x1, y1, x2, y2, scale=1.0):
+    """输入框专用的高灵敏度采样指纹（2px 步长、64 级量化），防止 1~2 字极短回复落入粗网格缝隙漏检。"""
+    x1, y1 = max(0, int(x1)), max(0, int(y1))
+    x2, y2 = min(capture.width, int(x2)), min(capture.height, int(y2))
+    step = max(1, int(2 * scale))
+    pixels, w = capture.pixels, capture.width
+    buf = bytearray()
+    for y in range(y1, y2, step):
+        row = y * w * 4
+        for x in range(x1, x2, step):
+            off = row + x * 4
+            buf.append(pixels[off] >> 2)
+            buf.append(pixels[off + 1] >> 2)
+            buf.append(pixels[off + 2] >> 2)
+    return hashlib.md5(bytes(buf)).hexdigest()
 
 
 def _regionFingerprint(capture, x1, y1, x2, y2, step=4):
@@ -398,17 +438,21 @@ def _titleFingerprint(capture, layout, rowTop, rowBottom):
         return ""
     refB, refG, refR = _medianByte(bgB), _medianByte(bgG), _medianByte(bgR)
 
-    stepScan = max(1, int(scale))
+    # 逐列扫描并遇大段空白即截断，彻底避免右侧时间文字（如 21:26 / 昨天）混入标题指纹
+    gapLimit = max(14, int(18 * scale))
     minX, minY, maxX, maxY = x2, y2, x1, y1
     inkHits = 0
-    for y in range(y1, y2, stepScan):
-        row = y * w * 4
-        for x in range(x1, x2, stepScan):
-            off = row + x * 4
+    seenInk = False
+    blankCols = 0
+    for x in range(x1, x2):
+        colHit = False
+        for y in range(y1, y2):
+            off = (y * w + x) * 4
             b, g, r = pixels[off], pixels[off + 1], pixels[off + 2]
             if _isWechatBadgeRed(b, g, r):
                 continue
             if abs(b - refB) + abs(g - refG) + abs(r - refR) > 30:
+                colHit = True
                 inkHits += 1
                 if x < minX:
                     minX = x
@@ -418,6 +462,13 @@ def _titleFingerprint(capture, layout, rowTop, rowBottom):
                     minY = y
                 if y > maxY:
                     maxY = y
+        if colHit:
+            seenInk = True
+            blankCols = 0
+        elif seenInk:
+            blankCols += 1
+            if blankCols >= gapLimit:
+                break
     if inkHits < 6 or (maxX - minX) < int(4 * scale) or (maxY - minY) < int(4 * scale):
         return ""
 
@@ -435,6 +486,79 @@ def _titleFingerprint(capture, layout, rowTop, rowBottom):
                 continue
             diff = abs(b - refB) + abs(g - refG) + abs(r - refR)
             buf.append(0 if diff < 28 else (1 if diff < 85 else 2))
+    return hashlib.md5(bytes(buf)).hexdigest()
+
+
+def _selfBubbleInkFingerprint(capture, box, scale):
+    """对己方绿色文字气泡内部文字墨迹算抗纵向滚动指纹，既实现 0-API 复核又杜绝同尺寸不同句子的碰撞。"""
+    if capture is None or box is None:
+        return ""
+    x1, y1, x2, y2 = box
+    pad = max(4, int(5 * scale))
+    ix1, iy1 = max(0, x1 + pad), max(0, y1 + pad)
+    ix2, iy2 = min(capture.width, x2 - pad), min(capture.height, y2 - pad)
+    if ix2 - ix1 < int(12 * scale) or iy2 - iy1 < int(10 * scale):
+        return ""
+
+    pixels, w = capture.pixels, capture.width
+    borderB, borderG, borderR = [], [], []
+    stepX = max(2, (ix2 - ix1) // 10)
+    stepY = max(2, (iy2 - iy1) // 6)
+    for x in range(ix1, ix2, stepX):
+        for y in (iy1, iy2 - 1):
+            off = (y * w + x) * 4
+            borderB.append(pixels[off])
+            borderG.append(pixels[off + 1])
+            borderR.append(pixels[off + 2])
+    for y in range(iy1, iy2, stepY):
+        for x in (ix1, ix2 - 1):
+            off = (y * w + x) * 4
+            borderB.append(pixels[off])
+            borderG.append(pixels[off + 1])
+            borderR.append(pixels[off + 2])
+    if not borderB:
+        return ""
+    fillB, fillG, fillR = _medianByte(borderB[:]), _medianByte(borderG[:]), _medianByte(borderR[:])
+    # 仅对微信己方绿色文字气泡（浅色 #95EC69 / 深色 #28B561）生成文字墨迹指纹，图片/表情包走常规路径
+    if not (fillG >= 100 and fillG - fillR >= 15 and fillG - fillB >= 15):
+        return ""
+    uniform = sum(
+        1
+        for b, g, r in zip(borderB, borderG, borderR)
+        if abs(b - fillB) + abs(g - fillG) + abs(r - fillR) <= 28
+    )
+    if uniform / len(borderB) < 0.55:
+        return ""
+
+    minX, minY, maxX, maxY = ix2, iy2, ix1, iy1
+    inkHits = 0
+    for y in range(iy1, iy2):
+        row = y * w * 4
+        for x in range(ix1, ix2):
+            off = row + x * 4
+            if abs(pixels[off] - fillB) + abs(pixels[off + 1] - fillG) + abs(pixels[off + 2] - fillR) > 42:
+                inkHits += 1
+                if x < minX:
+                    minX = x
+                if x > maxX:
+                    maxX = x
+                if y < minY:
+                    minY = y
+                if y > maxY:
+                    maxY = y
+    if inkHits < 8 or (maxX - minX) < int(3 * scale) or (maxY - minY) < int(3 * scale):
+        return ""
+
+    stepHash = max(1, int(2 * scale))
+    bw = maxX - minX
+    bh = maxY - minY
+    buf = bytearray([(bw >> 8) & 0xFF, bw & 0xFF, (bh >> 8) & 0xFF, bh & 0xFF])
+    for y in range(minY, maxY + 1, stepHash):
+        row = y * w * 4
+        for x in range(minX, maxX + 1, stepHash):
+            off = row + x * 4
+            diff = abs(pixels[off] - fillB) + abs(pixels[off + 1] - fillG) + abs(pixels[off + 2] - fillR)
+            buf.append(0 if diff < 35 else (1 if diff < 110 else 2))
     return hashlib.md5(bytes(buf)).hexdigest()
 
 
@@ -471,16 +595,25 @@ def findUnreadRows(capture, layout):
     rows = []
     badgeOffsetY = max(int(12 * scale), int(rowH * 0.25))
     minRowH = max(int(36 * scale), int(rowH * 0.55))
+    minBadgeSpacing = max(int(38 * scale), int(rowH * 0.62))
     for cTop, cBot, totalHits in clusters:
-        if totalHits < 6 or (cBot - cTop) > int(30 * scale):
+        if totalHits < 5 or (cBot - cTop) > int(30 * scale):
             continue
         badgeY = (cTop + cBot) // 2
+        xs = [x for y in range(cTop, cBot + 1) for x in range(x1, x2)
+              if _isWechatBadgeRed(*capture.pixel(x, y))]
+        if not xs:
+            continue
+        # 若紧跟在上方已检出红点行下半部（间距 < 0.62*rowH 且贴近右侧文本区），实为同行的红色 [有人@我] 左缘而非新行角标
+        if rows and (badgeY - rows[-1].badgeY) < minBadgeSpacing and min(xs) >= x2 - int(12 * scale):
+            rows[-1].hasRedMention = True
+            continue
         rowTop = max(yStart, badgeY - badgeOffsetY)
         rowBottom = min(layout.oy + layout.ch, rowTop + rowH)
         if rowBottom - rowTop < minRowH:
             continue
         # 检查预览文字区是否有红色（[有人@我]），严格限定下半行预览区避免被宽红点（如 99+）误触发
-        mx1 = max(layout.sessionLeft + int(68 * scale), layout.badgeX2 + int(4 * scale))
+        mx1 = max(layout.sessionLeft + int(64 * scale), min(layout.badgeX2, layout.sessionLeft + int(66 * scale)))
         mx2 = layout.splitterX - int(8 * scale)
         my1 = rowTop + int(rowH * 0.48)
         my2 = rowBottom - int(6 * scale)
@@ -504,7 +637,16 @@ def findUnreadRows(capture, layout):
             step=max(3, int(4 * scale)),
         )
         titleHash = _titleFingerprint(capture, layout, rowTop, rowBottom)
-        rows.append(RedRow(rowTop, rowBottom, (rowTop + rowBottom) // 2, badgeY, mentionHits >= 4, rowHash, titleHash))
+        # 只有位置、尺寸和填充率均符合角标的红块（含免打扰小红点）才走本地路径。零散红色仍交给模型核实。
+        width = max(xs) - min(xs) + 1
+        height = cBot - cTop + 1
+        confirmed = (
+            max(4.0, 4 * scale) <= height <= 24 * scale and .65 <= width / height <= 2.7
+            and .35 <= len(xs) / (width * height) <= 1.0
+            and abs((min(xs) + max(xs)) - (x1 + x2)) <= 20 * scale
+        )
+        rows.append(RedRow(rowTop, rowBottom, (rowTop + rowBottom) // 2, badgeY, mentionHits >= 4,
+                           rowHash, titleHash, confirmed))
     return rows
 
 
@@ -554,14 +696,55 @@ def scanMessageAvatars(capture, layout):
             else:
                 runs.append((y, y))
         minH, maxH = int(20 * scale), int(58 * scale)
-        return [(a, b, side) for a, b in runs if minH <= (b - a) <= maxH]
+        clipMinH = int(10 * scale)
+        topClipLimit = y1 + int(6 * scale)
+        return [
+            (a, b, side)
+            for a, b in runs
+            if minH <= (b - a) <= maxH or (a <= topClipLimit and clipMinH <= (b - a) <= maxH)
+        ]
 
     inMin, inMax = int(16 * scale), int(64 * scale)
     avatars = detectLane(chatLeft + inMin, chatLeft + inMax, "other") + detectLane(
         chatRight - inMax, chatRight - inMin, "self"
     )
     avatars.sort(key=lambda item: item[0])
-    return avatars
+    if avatars:
+        return avatars
+
+    # 兜底：单条超长消息占满整个可视区、顶部头像已滚出 msgTopY 时，按绿色气泡或左右停靠不对称性恢复方向
+    midX1, midX2 = chatLeft + inMax, chatRight - inMax
+    if midX2 - midX1 >= int(140 * scale) and y2 - y1 >= int(80 * scale):
+        step = max(2, int(4 * scale))
+        span = min(int(110 * scale), (midX2 - midX1) // 2)
+
+        def bandStats(bx1, bx2):
+            bx1, bx2 = max(chatLeft, bx1), min(chatRight, bx2)
+            tot = dif = grn = 0
+            for y in range(y1 + step, y2 - step, step * 2):
+                row = y * w * 4
+                for x in range(bx1, bx2, step):
+                    off = row + x * 4
+                    b, g, r = pixels[off], pixels[off + 1], pixels[off + 2]
+                    tot += 1
+                    if abs(b - refB) + abs(g - refG) + abs(r - refR) > 22:
+                        dif += 1
+                    if g >= 110 and g - r >= 20 and g - b >= 20:
+                        grn += 1
+            return (dif / tot if tot else 0.0), (grn / tot if tot else 0.0)
+
+        leftOuter, _ = bandStats(chatLeft + inMin, chatLeft + inMax)
+        rightOuter, _ = bandStats(chatRight - inMax, chatRight - inMin)
+        innerLeft, _ = bandStats(midX1, midX1 + span)
+        innerRight, rightGreen = bandStats(midX2 - span, midX2)
+        anchorBot = min(y2, y1 + int(40 * scale))
+        if rightGreen >= 0.06 and leftOuter < 0.05:
+            return [(y1, anchorBot, "self")]
+        if innerLeft >= 0.16 and rightOuter < 0.04 and innerLeft >= max(0.01, innerRight) * 1.8:
+            return [(y1, anchorBot, "other")]
+        if innerRight >= 0.16 and leftOuter < 0.04 and innerRight >= max(0.01, innerLeft) * 1.8:
+            return [(y1, anchorBot, "self")]
+    return []
 
 
 def _parseJsonObject(text):
@@ -574,6 +757,14 @@ def _parseJsonObject(text):
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def _visualBool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return {"true": True, "false": False}.get(value.strip().lower())
+    return None
 
 
 def _cleanVisualMemory(preview):
@@ -597,7 +788,7 @@ def _needsVisualSummary(preview, bubbleCount):
 
 
 class VisualWeChatAdapter:
-    """免 UIA 纯视觉适配器，实现与 WeChatAdapter 相同的 poll / send / consumePhoneActivity 接口。"""
+    """免 UIA 纯视觉适配器，实现与 WeChatAdapter 相同的 poll / send 接口。"""
 
     usesSyntheticInput = True
 
@@ -618,44 +809,70 @@ class VisualWeChatAdapter:
         if not apiKey:
             raise ValueError("请填写 deepseekApiKey 或设置 DEEPSEEK_API_KEY。")
         self.visionClient = OpenAI(
-            api_key=apiKey,
-            base_url=config.get("deepseekBaseUrl", "https://api.deepseek.com"),
-            timeout=config["requestTimeout"],
-            max_retries=0,
+            api_key=apiKey, base_url=getBaseUrl(config), timeout=config["requestTimeout"], max_retries=0
         )
 
         self.epochGuard = None
         self.initialized = False
         self._scrollBaselineDone = False
         self._nextScrollScan = 0.0
+        self.stash = []
+        self._stashedAfterBotSend = set()
         self.skippedHashes = set()
         self.rowMetaCache = {}
         self.titleIdentityCache = {}
         self._gridCache = {}
-        self.verifiedChatKind = {}
-        self.detectedGroupNames = set()
+        self._readKinds = {}
+        # 接管范围随进程启动时的配置固定。仅缓存静态规则排除的群，跨接管周期保留。
+        self._excludedGroups = {}
         self.lastMsgHash = {}
         self.lastSelfHash = {}
         self.lastBotSelfHash = {}
-        self.lastBotSelfSig = {}
+        self.lastBotSelfInk = {}
         self._selfBubbleTextCache = {}
+        self._selfBubbleInkCache = {}
         self.lastBotReply = {}
         self.acknowledgedSelf = {}
+        self._sampledChats = set()
         self.phoneWatches = {}
-        self._watchedNotify = []
+        self.phoneCooldownUntil = 0.0
+        self._cooldownActive = False
+        self._observedUnreadTitles = {}
+        self._visionResumeAt = 0.0
+        self._localReader = None
+        self.replyResumeAt = 0.0
+        self._botTouchedTitles = {}
+        self._botTouchedNames = {}
+        self._visionDropExtra = False
+        self._visionExtra400Count = 0
+        self._rowFailBackoff = {}
         self.lastRowY = {}
         self.botSentAt = {}
         self.lastAnyBotSentAt = 0.0
         self.seenOtherChats = set()
         self.ignoredPreviews = {}
         self.parkY = None
-        self._phoneReason = None
+        self._parkTitle = ""
         self._mainHandle = None
         self._lastStatus = None
         self._syntheticSeq = 0
         self._syntheticMarker = None
         self.senderTracker = SenderTracker()
         self.recentVisualKeys = deque(maxlen=100)
+
+    def isPhonePaused(self):
+        return bool(self.phoneWatches) or time.monotonic() < self.phoneCooldownUntil
+
+    def _markBotTouched(self, conversation="", titleHash=""):
+        now = time.monotonic()
+        if titleHash:
+            self._botTouchedTitles[titleHash] = now
+            self._observedUnreadTitles.pop(titleHash, None)
+        if conversation:
+            self._botTouchedNames[conversation] = now
+            for th, info in list(self._observedUnreadTitles.items()):
+                if info.get("name") == conversation:
+                    self._observedUnreadTitles.pop(th, None)
 
     def seedBotReplies(self, mapping):
         """从持久化数据库恢复每个会话中助手上一句回复 s。"""
@@ -665,18 +882,14 @@ class VisualWeChatAdapter:
                 self.lastBotReply[conv] = cleaned
 
     def recordBotReply(self, conversation, reply):
-        """助手成功发出一句回复后，更新该会话的 s 并解除过期/监测状态。"""
+        """助手成功发出一句回复后，更新该会话的 s 并更新已确认的己方消息状态。"""
         cleaned = (reply or "").strip()
         if not conversation or not cleaned:
             return
         self.lastBotReply[conversation] = cleaned
+        self._sampledChats.add(conversation)
         self.acknowledgedSelf.pop(conversation, None)
-        self.phoneWatches.pop(conversation, None)
         self.ignoredPreviews.pop(conversation, None)
-
-    def consumeWatchedChats(self):
-        items, self._watchedNotify = self._watchedNotify, []
-        return items
 
     def _syncEpoch(self, epochGuard):
         if self.epochGuard is not epochGuard:
@@ -684,8 +897,33 @@ class VisualWeChatAdapter:
             self.initialized = False
             self._scrollBaselineDone = False
             self._nextScrollScan = 0.0
+            self.stash.clear()
+            self._stashedAfterBotSend.clear()
             self.skippedHashes.clear()
-            self._phoneReason = None
+            self._observedUnreadTitles.clear()
+            self._rowFailBackoff.clear()
+            self._sampledChats.clear()
+            self.acknowledgedSelf.clear()
+            self._readKinds.clear()
+
+    def _captureExternalCursor(self):
+        if self.config.get("onlyWhenPcIdle", False):
+            return None, self._syntheticSeq
+        try:
+            pos = getCursorPos()
+            if not isCursorOverWechat(pos):
+                return pos, self._syntheticSeq
+        except Exception:
+            pass
+        return None, self._syntheticSeq
+
+    def _restoreExternalCursor(self, savedPos, startSeq):
+        if savedPos is not None and self._syntheticSeq != startSeq:
+            try:
+                setCursorPos(*savedPos)
+                self._noteSyntheticInput()
+            except Exception:
+                pass
 
     def _noteSyntheticInput(self):
         """在 SendInput 之后记录最新系统输入序号，避免 onlyWhenPcIdle 模式下误判自己操作。"""
@@ -698,14 +936,6 @@ class VisualWeChatAdapter:
 
     def syntheticInputState(self):
         return self._syntheticSeq, self._syntheticMarker
-
-    def _markPhoneActivity(self, reason):
-        if self._phoneReason is None:
-            self._phoneReason = reason
-
-    def consumePhoneActivity(self):
-        reason, self._phoneReason = self._phoneReason, None
-        return reason
 
     def _getHandle(self):
         if self._mainHandle and isWindow(self._mainHandle):
@@ -753,6 +983,11 @@ class VisualWeChatAdapter:
             ) = savedGrid
         return handle, capture, layout
 
+    @staticmethod
+    def _looksTruncated(rawName):
+        s = (rawName or "").strip()
+        return s.endswith(("…", "..", "."))
+
     def _matchKnownName(self, rawName):
         name = (rawName or "").strip()
         if not name:
@@ -760,6 +995,8 @@ class VisualWeChatAdapter:
         if name in self.knownNames:
             return name
         trimmed = name.strip("….· ")
+        if trimmed != name or name.endswith("."):
+            trimmed = re.sub(r"[1l|]?[.…·]+$", "", name).strip()
         if len(trimmed) >= 3:
             for matcher in (
                 lambda k: k.startswith(trimmed),
@@ -769,28 +1006,148 @@ class VisualWeChatAdapter:
                 matches = [k for k in self.knownNames if matcher(k)]
                 if len(matches) == 1:
                     return matches[0]
-            # 容错：首字或个别字符识别偏差时，按字符集合重合度唯一归并到已知名称
+            # 容错：首字或个别形近字识别偏差（如“干饭”->“平饭”）时，按序列相似度与字符重合度唯一归并
             tSet = set(trimmed)
             scored = []
             for k in self.knownNames:
-                if len(k) < 3:
+                if len(k) < 3 or abs(len(trimmed) - len(k)) > 3:
                     continue
                 kSet = set(k)
                 overlap = len(tSet & kSet) / max(len(tSet), len(kSet))
-                if overlap >= 0.72 and abs(len(trimmed) - len(k)) <= 3:
-                    scored.append((overlap, k))
+                seqRatio = SequenceMatcher(None, trimmed, k).ratio()
+                if overlap >= 0.72 and seqRatio >= 0.75:
+                    scored.append((max(overlap, seqRatio), k))
             if len(scored) == 1:
                 return scored[0][1]
             if len(scored) > 1:
                 scored.sort(reverse=True)
-                if scored[0][0] - scored[1][0] >= 0.15:
+                if scored[0][0] - scored[1][0] >= 0.12:
                     return scored[0][1]
         return name
 
-    def _identifyRow(self, capture, layout, row):
+    def _visionCreate(self, messages, maxTokens, booleanFields=()):
+        if time.monotonic() < self._visionResumeAt:
+            raise RuntimeError("视觉接口退避中")
+        for attempt in range(2):
+            try:
+                response = self._visionRequest(messages, maxTokens)
+                content = (response.choices[0].message.content or "").strip() if response.choices else ""
+                data = _parseJsonObject(content) if booleanFields else {}
+                if content and data is not None and all(_visualBool(data.get(k)) is not None for k in booleanFields):
+                    return response
+                if attempt:
+                    raise ValueError("视觉模型连续返回空内容或无效字段")
+                maxTokens = max(maxTokens, 1024)
+            except Exception as error:
+                if attempt or not transientApiError(error):
+                    delay = apiBackoffSeconds(error)
+                    if delay:
+                        self._visionResumeAt = time.monotonic() + delay
+                        log(f"视觉接口暂停 {delay} 秒（{formatApiError(error)}），保留尚未打开的未读。")
+                    raise
+            time.sleep(0.5)
+
+    def _visionRequest(self, messages, maxTokens):
+        visionModel = self.config.get("visionModel") or ""
+        mainModel = self.config["deepseekModel"]
+        model = visionModel or mainModel
+        extra = (
+            None
+            if self._visionDropExtra
+            else apiExtraBody(self.config, model=model, modeKey="visionDisableThinking")
+        )
+        effectiveMax = max(maxTokens, 300) if extra else max(maxTokens, 8192)
+        kwargs = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": effectiveMax,
+        }
+        if extra:
+            kwargs["extra_body"] = extra
+        try:
+            return self.visionClient.chat.completions.create(**kwargs)
+        except BadRequestError:
+            # 1) 网关或上游节点拒绝关闭思考参数（HTTP 400）时，立即去掉 extra_body 重试一次
+            if extra:
+                try:
+                    resp = self.visionClient.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        max_tokens=max(maxTokens, 8192),
+                    )
+                    self._visionExtra400Count += 1
+                    if self._visionExtra400Count >= 2 and not self._visionDropExtra:
+                        self._visionDropExtra = True
+                        log(f"视觉模型「{model}」多次因关闭思考参数返回 400，已自动停用该参数继续识图。")
+                    return resp
+                except BadRequestError:
+                    pass
+            # 2) 若配置了独立 visionModel 仍报 400（如部分节点异常/不兼容），自动回退主模型重试一次
+            if visionModel and visionModel != mainModel:
+                mainExtra = apiExtraBody(self.config, model=mainModel, modeKey="disableThinking")
+                fbKwargs = {
+                    "model": mainModel,
+                    "messages": messages,
+                    "max_tokens": max(maxTokens, 300) if mainExtra else max(maxTokens, 8192),
+                }
+                if mainExtra:
+                    fbKwargs["extra_body"] = mainExtra
+                return self.visionClient.chat.completions.create(**fbKwargs)
+            raise
+
+    def _readLocal(self, method, *args):
+        if self._localReader is False:
+            return None
+        try:
+            if self._localReader is None:
+                from local_ocr import LocalOCR
+                self._localReader = LocalOCR()
+                log("本地 RapidOCR 已启用，会话名称和标题优先在本机识别。")
+            return getattr(self._localReader, method)(*args)
+        except Exception as error:
+            self._localReader = False
+            log(f"本地 OCR 不可用（{type(error).__name__}），已回退视觉接口。请检查 requirements.txt 安装结果。")
+            return None
+
+    def _identifyRow(self, capture, layout, row, allowRemote=True):
+        nowMono = time.monotonic()
+        backoff = self._rowFailBackoff.get(row.rowHash)
         cached = self.rowMetaCache.get(row.rowHash)
-        if cached is not None:
+        if cached and (cached["unread"] or row.badgeConfirmed is None or (backoff and nowMono < backoff[0])):
             return cached
+        if backoff is not None and nowMono < backoff[0]:
+            return None
+        if row.badgeConfirmed is not False:
+            local = self._readLocal("session", capture, layout, row)
+            if local:
+                rawName, preview = local
+                matched = self._matchKnownName(rawName)
+                truncated = self._looksTruncated(rawName) and matched not in self.knownNames
+                groupHint = (
+                    matched in self.groupNames
+                    or rawName.endswith("群")
+                    or bool(extractPreviewSender(preview))
+                    or row.hasRedMention
+                    or any(tok in preview for tok in ("[有人@我]", "[有人＠我]", "有人@我", "有人＠我", "@所有人", "＠所有人"))
+                )
+                # 若已限定 groupChats 且当前行为群聊、前缀也不匹配任何已知接管群，即使名字省略也可直接本地判定跳过
+                excludedTruncatedGroup = (
+                    truncated and groupHint and bool(self.config.get("groupChats")) and matched not in self.groupNames
+                )
+                if not truncated or excludedTruncatedGroup:
+                    return self._cacheRow(
+                        row,
+                        {
+                            "name": matched,
+                            "kind": "group" if groupHint else "friend",
+                            "unread": bool(row.badgeConfirmed),
+                            "mention": row.hasRedMention,
+                            "preview": preview,
+                        },
+                        local=True,
+                    )
+        if not allowRemote or time.monotonic() < self._visionResumeAt:
+            return None
         scale = layout.scale
         # 保留完整会话行（含左侧头像留白），彻底避免切掉会话名称首字
         pngUrl, _ = cropCapturePng(
@@ -807,7 +1164,7 @@ class VisualWeChatAdapter:
         hintPart = f"；常见群/联系人参考名：{', '.join(hints[:12])}（若画面文字与其中某项一致或仅因宽度省略，请输出完整原名）" if hints else ""
         prompt = (
             "请识别这张微信左侧会话列表单行截图（左侧为头像，中间上方为完整会话名，下方为最新消息预览），只输出严格 JSON，不要额外文字："
-            '{"name":"完整会话名称","kind":"friend或group","unread":true或false,"mention":true或false,"preview":"最新消息预览"}'
+            '{"name":"完整会话名称","kind":"friend","unread":true,"mention":false,"preview":"最新消息预览"}'
             "。规则："
             "1) name 必须从头完整读出不要漏首字；"
             "2) unread 仅当头像右上角确实贴有微信红色圆形红点或红底白字数字角标时为 true，若只是头像图片本身带红色则必须为 false；"
@@ -816,9 +1173,8 @@ class VisualWeChatAdapter:
             f"{hintPart}。"
         )
         try:
-            resp = self.visionClient.chat.completions.create(
-                model=self.config["deepseekModel"],
-                messages=[
+            resp = self._visionCreate(
+                [
                     {
                         "role": "user",
                         "content": [
@@ -827,30 +1183,47 @@ class VisualWeChatAdapter:
                         ],
                     }
                 ],
-                extra_body={"thinking": {"type": "disabled"}},
-                max_tokens=160,
+                maxTokens=160, booleanFields=("unread", "mention"),
             )
-            data = _parseJsonObject(resp.choices[0].message.content)
+            rawContent = (resp.choices[0].message.content or "").strip()
+            data = _parseJsonObject(rawContent)
+            if (not data or not isinstance(data.get("name"), str) or not data["name"].strip()
+                    or data.get("kind") not in ("group", "friend")
+                    or _visualBool(data.get("unread")) is None or _visualBool(data.get("mention")) is None):
+                rcLen = len(getattr(resp.choices[0].message, "reasoning_content", None) or "")
+                failCount = (backoff[1] if backoff else 0) + 1
+                self._rowFailBackoff[row.rowHash] = (time.monotonic() + min(30.0, 3.0 * failCount), failCount)
+                log(f"视觉识别会话字段无效（content={len(rawContent)}, thinking={rcLen}），稍后重试。")
+                return None
         except Exception as error:
-            log(f"视觉识别会话行失败（{type(error).__name__}）。")
+            failCount = (backoff[1] if backoff else 0) + 1
+            delay = max(apiBackoffSeconds(error), min(30.0, 3.0 * (2 ** min(failCount - 1, 3))))
+            if len(self._rowFailBackoff) > 200:
+                self._rowFailBackoff.clear()
+            self._rowFailBackoff[row.rowHash] = (time.monotonic() + delay, failCount)
+            if failCount == 1 or failCount % 3 == 0:
+                log(f"视觉识别会话行失败（{formatApiError(error)}），{delay:g} 秒后重试。")
             return None
-        if not data or not isinstance(data.get("name"), str) or not data["name"].strip():
-            return None
+        return self._cacheRow(row, data)
 
+    def _cacheRow(self, row, data, local=False):
         name = self._matchKnownName(data["name"])
-        unread = data.get("unread")
-        unreadBool = True if unread is None else bool(unread)
+        unreadBool = _visualBool(data["unread"])
         preview = str(data.get("preview") or "").strip()
-        mention = bool(data.get("mention")) or row.hasRedMention or ("[有人@我]" in preview)
+        mention = bool(
+            _visualBool(data["mention"])
+            or row.hasRedMention
+            or any(tok in preview for tok in ("[有人@我]", "[有人＠我]", "有人@我", "有人＠我"))
+        )
 
         # 强规则防漏判：私聊绝不会出现 [有人@我]、@所有人 或 “群成员: 消息” 预览
         hardGroupSignal = (
             name in self.groupNames
-            or name in self.detectedGroupNames
             or mention
             or "@所有人" in preview
             or "＠所有人" in preview
             or "[有人@我]" in preview
+            or "[有人＠我]" in preview
             or bool(extractPreviewSender(preview))
             or bool(groupCountSuffixPattern.search(name))
         )
@@ -860,47 +1233,75 @@ class VisualWeChatAdapter:
             kind = "friend"
         elif hardGroupSignal:
             kind = "group"
-        elif name in self.verifiedChatKind:
-            kind = self.verifiedChatKind[name]
         else:
             kind = "group" if data.get("kind") == "group" else "friend"
 
-        meta = {"name": name, "kind": kind, "unread": unreadBool, "mention": mention, "preview": preview}
+        meta = {"name": name, "kind": kind, "unread": unreadBool, "mention": mention, "preview": preview,
+                "source": "本地 OCR" if local else "视觉接口"}
+        if row.badgeConfirmed is None:
+            # 定位会话或停靠时读取的是普通已读行：不写入失败退避，同时缓存标题墨迹加速后续 0-API 找行
+            if row.titleHash and not self._looksTruncated(name):
+                if len(self.titleIdentityCache) > 600:
+                    for oldKey in list(self.titleIdentityCache)[:100]:
+                        self.titleIdentityCache.pop(oldKey, None)
+                self.titleIdentityCache[row.titleHash] = {"name": name, "kind": kind}
+        elif not unreadBool:
+            # 候选红点行被判定为假红点（如红色头像）：30 秒后允许复查，不污染标题缓存
+            self._rowFailBackoff[row.rowHash] = (time.monotonic() + 30, 0)
+        else:
+            self._rowFailBackoff.pop(row.rowHash, None)
+            if row.titleHash:
+                if len(self.titleIdentityCache) > 600:
+                    for oldKey in list(self.titleIdentityCache)[:100]:
+                        self.titleIdentityCache.pop(oldKey, None)
+                self.titleIdentityCache[row.titleHash] = {"name": name, "kind": kind}
         if len(self.rowMetaCache) > 400:
             for oldKey in list(self.rowMetaCache)[:100]:
                 self.rowMetaCache.pop(oldKey, None)
         self.rowMetaCache[row.rowHash] = meta
-        if row.titleHash:
-            if len(self.titleIdentityCache) > 600:
-                for oldKey in list(self.titleIdentityCache)[:100]:
-                    self.titleIdentityCache.pop(oldKey, None)
-            self.titleIdentityCache[row.titleHash] = {"name": name, "kind": kind}
         return meta
 
-    def _verifyChatKindFromTitleBar(self, chatCap, chatLayout, name):
-        """打开未在 privateChats 登记的会话后，通过右侧标题栏是否带 (人数) 二次确认是否为群聊。"""
-        if name in self.groupNames or name in self.detectedGroupNames:
+    @staticmethod
+    def _normTitle(text):
+        return (text or "").strip().replace("～", "~")
+
+    def _checkHeader(self, title, name):
+        if not isinstance(title, str) or not title.strip():
+            return None
+        title = title.strip()
+        count = re.search(r"[（(]\s*(\d{1,6})\s*[)）]$", title)
+        base = title[:count.start()].strip() if count else title
+        if not base or base.endswith(("…", "..")) or self._normTitle(base) != self._normTitle(name):
+            return None
+        if count:
+            log(f"标题核验：「{name}」右侧标题含人数后缀（{count[1]}）。")
             return "group"
-        if name in self.privateNames:
-            return "friend"
-        if name in self.verifiedChatKind:
-            return self.verifiedChatKind[name]
+        return "friend"
+
+    def _verifyChatKindFromTitleBar(self, chatCap, chatLayout, name):
+        """逐次核实当前页面的完整标题与人数，不缓存模型猜测。"""
+        title = self._readLocal("header", chatCap, chatLayout)
+        if title:
+            result = self._checkHeader(title, name)
+            if result is None:
+                log(f"本地标题「{title}」与列表「{name}」不一致，停止操作该会话。")
+            return result
         scale = chatLayout.scale
         tx1 = chatLayout.splitterX + int(10 * scale)
         ty1 = chatLayout.oy + int(4 * scale)
         tx2 = chatLayout.ox + chatLayout.cw - int(10 * scale)
         ty2 = min(chatLayout.msgTopY, chatLayout.oy + int(90 * scale))
-        titlePng, _ = cropCapturePng(chatCap, tx1, ty1, tx2, ty2, maxSide=512)
+        tx2 = min(tx2, tx1 + int(520 * scale))
+        titlePng, _ = cropCapturePng(chatCap, tx1, ty1, tx2, ty2, maxSide=1024)
         if not titlePng:
-            return "friend"
+            return None
         prompt = (
-            "请看这张微信右侧聊天窗口顶部标题栏截图，判断它是不是群聊（微信群聊标题右侧通常会带括号人数，如 “(3)” 或 “(42)”）。"
-            '只输出严格 JSON：{"isGroup":true或false}，不要其他文字。'
+            "逐字抄录微信聊天窗口左上角完整标题，保留实际可见的括号和人数，禁止推断、补字或添加人数。"
+            '只输出 JSON：{"title":"原文"}。看不清时 title 留空。'
         )
         try:
-            resp = self.visionClient.chat.completions.create(
-                model=self.config["deepseekModel"],
-                messages=[
+            resp = self._visionCreate(
+                [
                     {
                         "role": "user",
                         "content": [
@@ -909,19 +1310,13 @@ class VisualWeChatAdapter:
                         ],
                     }
                 ],
-                extra_body={"thinking": {"type": "disabled"}},
-                max_tokens=40,
+                maxTokens=100,
             )
             data = _parseJsonObject(resp.choices[0].message.content)
-        except Exception:
-            return "friend"
-        if not data or not isinstance(data.get("isGroup"), bool):
-            return "friend"
-        actual = "group" if data["isGroup"] else "friend"
-        self.verifiedChatKind[name] = actual
-        if actual == "group":
-            self.detectedGroupNames.add(name)
-        return actual
+        except Exception as error:
+            log(f"视觉标题核验失败（{formatApiError(error)}）。")
+            return None
+        return self._checkHeader(data.get("title"), name) if data else None
 
     def _verifyPersonalMention(self, msgPng, nick):
         """核验需 @ 群聊的最新对方消息截图是否真的个人 @ 了主人，排除 @所有人 误触发。"""
@@ -934,9 +1329,8 @@ class VisualWeChatAdapter:
             '只输出严格 JSON：{"atAll":true或false,"atMe":true或false}，不要其他文字。'
         )
         try:
-            resp = self.visionClient.chat.completions.create(
-                model=self.config["deepseekModel"],
-                messages=[
+            resp = self._visionCreate(
+                [
                     {
                         "role": "user",
                         "content": [
@@ -945,18 +1339,13 @@ class VisualWeChatAdapter:
                         ],
                     }
                 ],
-                extra_body={"thinking": {"type": "disabled"}},
-                max_tokens=50,
+                maxTokens=50, booleanFields=("atAll", "atMe"),
             )
             data = _parseJsonObject(resp.choices[0].message.content)
         except Exception as error:
-            log(f"视觉核验群 @ 归属失败（{type(error).__name__}），为防误回 @所有人 已保守跳过。")
+            log(f"视觉核验群 @ 归属失败（{formatApiError(error)}），为防误回 @所有人 已保守跳过。")
             return False
-        if not data:
-            return False
-        if bool(data.get("atAll")):
-            return False
-        return bool(data.get("atMe"))
+        return bool(data and _visualBool(data.get("atAll")) is False and _visualBool(data.get("atMe")) is True)
 
     def _tightSelfBubbleBox(self, capture, layout, avatars, selfIdx):
         """定位指定己方（self）消息气泡的紧包围盒，滚动位移后仍保持内容指纹稳定。"""
@@ -1016,9 +1405,8 @@ class VisualWeChatAdapter:
             "只输出消息内容本身，不要引号或任何多余解释。"
         )
         try:
-            resp = self.visionClient.chat.completions.create(
-                model=self.config["deepseekModel"],
-                messages=[
+            resp = self._visionCreate(
+                [
                     {
                         "role": "user",
                         "content": [
@@ -1027,16 +1415,15 @@ class VisualWeChatAdapter:
                         ],
                     }
                 ],
-                extra_body={"thinking": {"type": "disabled"}},
-                max_tokens=100,
+                maxTokens=100,
             )
             return (resp.choices[0].message.content or "").strip()
         except Exception as error:
-            log(f"视觉读取己方气泡文本失败（{type(error).__name__}）。")
+            log(f"视觉读取己方气泡文本失败（{formatApiError(error)}）。")
             return ""
 
-    def _extractLatestSelfBubble(self, conversation, chatCap, chatLayout, avatars):
-        """找出聊天区可见消息中最后一条己方（self）气泡，返回 (文本, 紧指纹, 4x4特征) 或 None。"""
+    def _extractLatestSelfBubble(self, conversation, chatCap, chatLayout, avatars, baselineOnly=False):
+        """找出聊天区可见消息中最后一条己方（self）气泡，返回 (文本, 紧指纹, 4x4特征, 文字墨迹指纹) 或 None。"""
         selfIdx = None
         for i in range(len(avatars) - 1, -1, -1):
             if avatars[i][2] == "self":
@@ -1050,60 +1437,80 @@ class VisualWeChatAdapter:
         x1, y1, x2, y2 = box
         bubbleFp = _regionFingerprint(chatCap, x1, y1, x2, y2, step=max(2, int(3 * chatLayout.scale)))
         bubbleSig = computeAvatarSignature(chatCap, x1, y1, x2, y2)
+        bubbleInk = _selfBubbleInkFingerprint(chatCap, box, chatLayout.scale)
+        if baselineOnly:
+            # 首次看到的历史气泡没有时间信息。只保存本地指纹，避免 OCR 波动触发全局暂停。
+            return "", bubbleFp, bubbleSig, bubbleInk
 
-        # 命中本地缓存、刚发出的气泡指纹或滚动后尺寸/视觉特征一致的己方气泡时 0 次 VLM 调用
+        # 命中本地缓存、抗滚动文字墨迹指纹或刚发出的气泡指纹时 0 次 VLM 调用
         cached = self._selfBubbleTextCache.get(bubbleFp)
         if cached is not None:
-            return cached, bubbleFp, bubbleSig
+            return cached, bubbleFp, bubbleSig, bubbleInk
+        if bubbleInk:
+            inkCached = self._selfBubbleInkCache.get(bubbleInk)
+            if inkCached is not None:
+                self._cacheSelfBubbleText(bubbleFp, inkCached, bubbleInk)
+                return inkCached, bubbleFp, bubbleSig, bubbleInk
         botReply = self.lastBotReply.get(conversation, "")
-        if botReply and bubbleFp == self.lastBotSelfHash.get(conversation):
-            self._cacheSelfBubbleText(bubbleFp, botReply)
-            return botReply, bubbleFp, bubbleSig
-        savedSigInfo = self.lastBotSelfSig.get(conversation)
-        if botReply and savedSigInfo is not None and bubbleSig is not None:
-            savedSig, sw, sh = savedSigInfo
-            if (
-                abs((x2 - x1) - sw) <= 6
-                and abs((y2 - y1) - sh) <= 6
-                and avatarDistance(bubbleSig, savedSig) <= 8.0
-            ):
-                self.lastBotSelfHash[conversation] = bubbleFp
-                self._cacheSelfBubbleText(bubbleFp, botReply)
-                return botReply, bubbleFp, bubbleSig
+        if botReply and (
+            bubbleFp == self.lastBotSelfHash.get(conversation)
+            or (bubbleInk and bubbleInk == self.lastBotSelfInk.get(conversation))
+        ):
+            self.lastBotSelfHash[conversation] = bubbleFp
+            if bubbleInk:
+                self.lastBotSelfInk[conversation] = bubbleInk
+            self._cacheSelfBubbleText(bubbleFp, botReply, bubbleInk)
+            return botReply, bubbleFp, bubbleSig, bubbleInk
         ack = self.acknowledgedSelf.get(conversation)
-        if ack is not None and ack[1] and ack[1] == bubbleFp:
-            return ack[0], bubbleFp, bubbleSig
+        if ack is not None:
+            ackFp = ack[1] if len(ack) > 1 else ""
+            ackInk = ack[3] if len(ack) > 3 else ""
+            if (ackFp and ackFp == bubbleFp) or (ackInk and bubbleInk and ackInk == bubbleInk):
+                return ack[0], bubbleFp, bubbleSig, bubbleInk
 
         bubblePng, _ = cropCapturePng(chatCap, x1, y1, x2, y2, maxSide=512)
         text = self._readSelfBubbleText(bubblePng)
-        if text:
-            self._cacheSelfBubbleText(bubbleFp, text)
-            if botReply and sameMessageText(text, botReply) and bubbleSig is not None:
-                self.lastBotSelfSig[conversation] = (bubbleSig, x2 - x1, y2 - y1)
-        return text, bubbleFp, bubbleSig
+        if not text:
+            # OCR 失败或返回空串时返回 None，避免把接口异常误判为“手机发了新消息”并锁死全局
+            return None
+        self._cacheSelfBubbleText(bubbleFp, text, bubbleInk)
+        return text, bubbleFp, bubbleSig, bubbleInk
 
-    def _cacheSelfBubbleText(self, bubbleFp, text):
+    def _cacheSelfBubbleText(self, bubbleFp, text, bubbleInk=""):
         if len(self._selfBubbleTextCache) > 300:
             self._selfBubbleTextCache.clear()
         self._selfBubbleTextCache[bubbleFp] = text
+        if bubbleInk:
+            if len(self._selfBubbleInkCache) > 300:
+                self._selfBubbleInkCache.clear()
+            self._selfBubbleInkCache[bubbleInk] = text
 
-    def _isExpectedSelf(self, conversation, selfText, selfFp, selfSig):
+    def _isExpectedSelf(self, conversation, selfText, selfFp, selfSig, selfInk=""):
         if selfFp and selfFp == self.lastBotSelfHash.get(conversation):
             return True
+        if selfInk and selfInk == self.lastBotSelfInk.get(conversation):
+            return True
         s = self.lastBotReply.get(conversation, "")
-        if s and selfText and sameMessageText(selfText, s):
+        if s and selfText and sameMessageText(selfText, s, fuzzy=True):
             if selfFp:
                 self.lastBotSelfHash[conversation] = selfFp
+            if selfInk:
+                self.lastBotSelfInk[conversation] = selfInk
             return True
         ack = self.acknowledgedSelf.get(conversation)
         if ack is not None:
-            ackText, ackFp, ackSig = ack
+            ackText = ack[0]
+            ackFp = ack[1] if len(ack) > 1 else ""
+            ackSig = ack[2] if len(ack) > 2 else None
+            ackInk = ack[3] if len(ack) > 3 else ""
             if ackFp and selfFp == ackFp:
                 return True
-            if ackText and selfText and sameMessageText(selfText, ackText):
+            if ackInk and selfInk and selfInk == ackInk:
+                return True
+            if ackText and selfText and sameMessageText(selfText, ackText, fuzzy=True):
                 return True
             if (
-                ackText.startswith("[")
+                (not ackText or ackText.startswith("["))
                 and selfText.startswith("[")
                 and ackSig is not None
                 and selfSig is not None
@@ -1112,10 +1519,12 @@ class VisualWeChatAdapter:
                 return True
         return False
 
-    def _selfUpdatedSinceWatch(self, watch, curText, curFp, curSig):
+    def _selfUpdatedSinceWatch(self, watch, curText, curFp, curSig, curInk=""):
         if curFp and watch.watchedSelfHash and curFp == watch.watchedSelfHash:
             return False
-        if curText and watch.watchedSelf and sameMessageText(curText, watch.watchedSelf):
+        if curInk and watch.watchedSelfInk and curInk == watch.watchedSelfInk:
+            return False
+        if curText and watch.watchedSelf and sameMessageText(curText, watch.watchedSelf, fuzzy=True):
             return False
         if (
             curText.startswith("[")
@@ -1125,9 +1534,12 @@ class VisualWeChatAdapter:
             and avatarDistance(curSig, watch.watchedSelfSig) <= 14.0
         ):
             return False
-        return bool(curText or curFp)
+        return bool(curText)
 
-    def _startOrRestartWatch(self, conversation, selfText, selfFp, selfSig, otherSnap, reason, restarted=False):
+    def _startOrRestartWatch(
+        self, conversation, selfText, selfFp, selfSig, otherSnap, reason, restarted=False, selfInk=""
+    ):
+        self._sampledChats.add(conversation)
         self.phoneWatches[conversation] = PhoneWatch(
             conversation=conversation,
             watchedSelf=selfText or "",
@@ -1135,12 +1547,12 @@ class VisualWeChatAdapter:
             watchedSelfHash=selfFp or "",
             watchedSelfSig=selfSig,
             otherSnapshot=otherSnap,
+            watchedSelfInk=selfInk or "",
         )
-        self._watchedNotify.append((conversation, reason))
         if restarted:
             log(f"「{conversation}」监测期间检测到你从手机发出了新消息，重新开启 {self.phoneWatchSeconds:g} 秒监测。")
         else:
-            log(f"检测到手机在线（{reason}），暂停「{conversation}」自动回复并开启 {self.phoneWatchSeconds:g} 秒监测。")
+            log(f"检测到手机在线（{reason}），暂停全部会话的自动回复并开启 {self.phoneWatchSeconds:g} 秒监测。")
 
     def _trailingOtherCrop(self, chatCap, chatLayout, avatars):
         """返回尾部连续对方消息的 (trailingOther列表, cropRect, msgHash)。"""
@@ -1155,7 +1567,9 @@ class VisualWeChatAdapter:
             return [], None, ""
         firstTop = trailingOther[-1][0]
         scale = chatLayout.scale
-        cropX1 = chatLayout.splitterX + int(64 * scale)
+        # 多条连续消息时保留左侧头像与群成员昵称区，避免把不同群成员的多条发言裁成同一人的无头像气泡
+        leftOffset = 12 if len(trailingOther) > 1 else 64
+        cropX1 = chatLayout.splitterX + int(leftOffset * scale)
         cropX2 = chatLayout.ox + chatLayout.cw - int(20 * scale)
         cropY1 = max(chatLayout.msgTopY, firstTop - int(16 * scale))
         cropY2 = chatLayout.inputTopY - int(4 * scale)
@@ -1175,6 +1589,96 @@ class VisualWeChatAdapter:
     def _sendEnterKey(self):
         sendEnterKey()
         self._noteSyntheticInput()
+
+    def _sendClearInput(self):
+        sendClearInput()
+        self._noteSyntheticInput()
+
+    def _observeUnreadTitle(self, titleHash, name):
+        if not titleHash or not name or name in systemChats:
+            return
+        if len(self._observedUnreadTitles) > 80:
+            self._observedUnreadTitles.clear()
+        self._observedUnreadTitles[titleHash] = {"name": name, "miss": 0, "readFrames": 0}
+
+    def _detectVisualBadgeVanished(self, capture, layout, unreadRows):
+        """0-API 检测：已确认的未读红点在并非本程序点击的情况下自行消失 -> 说明你在手机上已读或已回复。"""
+        now = time.monotonic()
+        for cache in (self._botTouchedTitles, self._botTouchedNames):
+            for k, ts in list(cache.items()):
+                if now - ts > 15.0:
+                    cache.pop(k, None)
+
+        if self._cooldownActive and now >= self.phoneCooldownUntil:
+            self._cooldownActive = False
+            self.phoneCooldownUntil = 0.0
+            self._sampledChats.clear()
+            if not self.phoneWatches:
+                log(f"已满 {self.phoneWatchSeconds:g} 秒未检测到手机端新活动，恢复自动接管。")
+
+        if not self._observedUnreadTitles:
+            return False
+
+        currentUnreadTitles = {r.titleHash for r in unreadRows if r.titleHash}
+        missing = []
+        for th, info in list(self._observedUnreadTitles.items()):
+            if th in currentUnreadTitles:
+                info["miss"] = 0
+                info["readFrames"] = 0
+            else:
+                missing.append((th, info))
+        if not missing:
+            return False
+
+        # 仅在有曾观测到的未读红点消失时，扫描首屏当前“无红点”会话行的标题指纹（0 API）
+        scale = layout.scale
+        rowH = layout.rowH
+        minY = layout.sessionTop + max(int(16 * scale), rowH // 4)
+        maxY = layout.oy + layout.ch - max(int(16 * scale), rowH // 4)
+        unreadYs = [r.rowCenterY for r in unreadRows]
+        visibleReadTitles = set()
+        y = layout.sessionTop + rowH // 2
+        while y <= maxY:
+            if y >= minY and all(abs(y - uy) >= rowH // 2 for uy in unreadYs):
+                rTop = max(layout.sessionTop, int(y - rowH // 2))
+                rBot = min(layout.oy + layout.ch, rTop + rowH)
+                th = _titleFingerprint(capture, layout, rTop, rBot)
+                if th:
+                    visibleReadTitles.add(th)
+            y += rowH
+
+        detected = False
+        for th, info in missing:
+            convName = info.get("name", "")
+            if th in visibleReadTitles:
+                info["readFrames"] += 1
+                if info["readFrames"] < 2:
+                    continue
+                self._observedUnreadTitles.pop(th, None)
+                if convName in systemChats:
+                    continue
+                if (
+                    now - self._botTouchedTitles.get(th, 0.0) < 12.0
+                    or now - self._botTouchedNames.get(convName, 0.0) < 12.0
+                ):
+                    continue
+                wasPaused = self.isPhonePaused()
+                self.phoneCooldownUntil = max(self.phoneCooldownUntil, now + self.phoneWatchSeconds)
+                self._cooldownActive = True
+                detected = True
+                if wasPaused:
+                    log(f"监测期间检测到你在手机端查看或回复了「{convName}」，已重新计时 {self.phoneWatchSeconds:g} 秒。")
+                else:
+                    log(
+                        f"检测到手机在线（「{convName}」的未读红点在手机端已查看或回复），"
+                        f"暂停全部会话的自动回复 {self.phoneWatchSeconds:g} 秒。"
+                    )
+            else:
+                info["readFrames"] = 0
+                info["miss"] = info.get("miss", 0) + 1
+                if info["miss"] >= 3:
+                    self._observedUnreadTitles.pop(th, None)
+        return detected
 
     def _sessionListFingerprint(self, capture, layout):
         scale = layout.scale
@@ -1226,6 +1730,8 @@ class VisualWeChatAdapter:
 
     def _ensureParkY(self, capture, layout):
         """扫描会话列表前 5 行寻找「文件传输助手」等中立系统会话，供读发完后停靠。"""
+        if self.parkY and self._makeRowAt(capture, layout, self.parkY).titleHash != self._parkTitle:
+            self.parkY = None
         if self.parkY is not None:
             return self.parkY
         scale = layout.scale
@@ -1254,9 +1760,21 @@ class VisualWeChatAdapter:
                 ),
                 _titleFingerprint(capture, layout, rTop, rBot),
             )
-            meta = self._identifyRow(capture, layout, row)
-            if meta and meta["name"] in systemChats:
+            if self._excludedGroupName(capture, layout, row):
+                continue
+            # 停靠属于辅助动作，不为找文件传输助手串行请求五次远程模型。
+            local = self._readLocal("session", capture, layout, row)
+            if local:
+                meta = {"name": local[0]}
+            elif self._localReader is False:
+                meta = self._identifyRow(capture, layout, row)
+            else:
+                continue
+            if time.monotonic() < self._visionResumeAt:
+                return 0
+            if meta and meta["name"] in systemChats and row.titleHash:
                 self.parkY = row.rowCenterY
+                self._parkTitle = row.titleHash
                 log(f"视觉模式已锁定停靠会话：「{meta['name']}」（第 {idx + 1} 行）。")
                 return self.parkY
         self.parkY = 0
@@ -1271,6 +1789,9 @@ class VisualWeChatAdapter:
             return
         parkY = self._ensureParkY(curCap, curLayout)
         if parkY:
+            _, curCap, curLayout = self._captureAndLayout()
+            if curCap is None or self._makeRowAt(curCap, curLayout, parkY).titleHash != self._parkTitle:
+                return
             clickX = (curLayout.sessionLeft + curLayout.splitterX) // 2
             self._clickInWindow(handle, curCap, clickX, parkY)
             time.sleep(0.15)
@@ -1325,6 +1846,23 @@ class VisualWeChatAdapter:
             needsSummary=needsSum,
         )
 
+    def _releaseUnavailableWatch(self, conv, watch, reason):
+        watch.verifyFailures += 1
+        if watch.verifyFailures >= 2:
+            if watch.watchedSelf or watch.watchedSelfHash or watch.watchedSelfInk:
+                self.acknowledgedSelf[conv] = (
+                    watch.watchedSelf,
+                    watch.watchedSelfHash,
+                    watch.watchedSelfSig,
+                    watch.watchedSelfInk,
+                )
+            self.phoneWatches.pop(conv, None)
+            self.ignoredPreviews.pop(conv, None)
+            log(f"「{conv}」监测已满 {self.phoneWatchSeconds:g} 秒且{reason}，自动恢复接管。")
+            return True
+        watch.deadline = time.monotonic() + min(15.0, self.phoneWatchSeconds)
+        return False
+
     def _checkExpiredWatches(self, handle, capture, layout, scanAllowed, epochGuard):
         """复核已到期的 2 分钟手机监测会话：若最新己方气泡更新则重启 2 分钟，否则恢复接管。"""
         now = time.monotonic()
@@ -1336,17 +1874,19 @@ class VisualWeChatAdapter:
         for conv, watch in expired:
             if not epochGuard():
                 break
+            if (not watch.watchedSelf and not watch.watchedSelfHash and not watch.watchedSelfInk) or not self.allows(conv):
+                self.phoneWatches.pop(conv, None)
+                self.ignoredPreviews.pop(conv, None)
+                self._sampledChats.discard(conv)
+                log(f"「{conv}」触发的 {self.phoneWatchSeconds:g} 秒手机在线暂停已到期，恢复自动接管。")
+                continue
             rowY, locCap, locLayout, scrolledSteps, topFp = self._locateConversationY(
                 handle, curCap, curLayout, conv, epochGuard=epochGuard
             )
             if rowY is None:
-                if watch.watchedSelf or watch.watchedSelfHash:
-                    self.acknowledgedSelf[conv] = (watch.watchedSelf, watch.watchedSelfHash, watch.watchedSelfSig)
-                self.phoneWatches.pop(conv, None)
-                self.ignoredPreviews.pop(conv, None)
-                log(f"「{conv}」监测已满 {self.phoneWatchSeconds:g} 秒且会话未活跃，恢复自动接管。")
+                self._releaseUnavailableWatch(conv, watch, "会话已不在当前视野列表")
                 continue
-
+            self._markBotTouched(conv)
             clickX = (locLayout.sessionLeft + locLayout.splitterX) // 2
             self._clickInWindow(handle, locCap, clickX, rowY)
             time.sleep(0.35)
@@ -1354,10 +1894,26 @@ class VisualWeChatAdapter:
             if chatCap is None or chatLayout is None:
                 if scrolledSteps > 0 and topFp is not None:
                     self._scrollSessionToTop(handle, locCap, locLayout, topFp, scrolledSteps)
+                self._releaseUnavailableWatch(conv, watch, "暂时无法截取会话画面")
                 continue
 
             avatars = scanMessageAvatars(chatCap, chatLayout)
-            latestSelf = self._extractLatestSelfBubble(conv, chatCap, chatLayout, avatars) if avatars else None
+            if not avatars:
+                self._releaseUnavailableWatch(conv, watch, "会话区未检测到消息头像")
+                self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
+                _, curCap, curLayout = self._captureAndLayout()
+                if curCap is None or curLayout is None:
+                    break
+                continue
+            latestSelf = self._extractLatestSelfBubble(conv, chatCap, chatLayout, avatars)
+            if latestSelf is None and any(a[2] == "self" for a in avatars):
+                self._releaseUnavailableWatch(conv, watch, "暂未能识别己方气泡")
+                self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
+                _, curCap, curLayout = self._captureAndLayout()
+                if curCap is None or curLayout is None:
+                    break
+                continue
+            watch.verifyFailures = 0
             trailingOther, cropRect, otherHash = (
                 self._trailingOtherCrop(chatCap, chatLayout, avatars)
                 if avatars and avatars[-1][2] == "other"
@@ -1372,6 +1928,7 @@ class VisualWeChatAdapter:
                     otherHash,
                     f"「{conv}」监测期内最新己方发言已更新",
                     restarted=True,
+                    selfInk=latestSelf[3],
                 )
                 self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
                 _, curCap, curLayout = self._captureAndLayout()
@@ -1382,8 +1939,13 @@ class VisualWeChatAdapter:
             # 满 2 分钟未更新，恢复自动接管
             if latestSelf is not None:
                 self.acknowledgedSelf[conv] = latestSelf
-            elif watch.watchedSelf or watch.watchedSelfHash:
-                self.acknowledgedSelf[conv] = (watch.watchedSelf, watch.watchedSelfHash, watch.watchedSelfSig)
+            elif watch.watchedSelf or watch.watchedSelfHash or watch.watchedSelfInk:
+                self.acknowledgedSelf[conv] = (
+                    watch.watchedSelf,
+                    watch.watchedSelfHash,
+                    watch.watchedSelfSig,
+                    watch.watchedSelfInk,
+                )
             self.phoneWatches.pop(conv, None)
             self.ignoredPreviews.pop(conv, None)
             log(f"「{conv}」已满 {self.phoneWatchSeconds:g} 秒未检测到你从手机发新消息，恢复自动接管。")
@@ -1396,10 +1958,9 @@ class VisualWeChatAdapter:
                 and self.allows(conv)
                 and scanAllowed(conv)
             ):
-                kind = "group" if (conv in self.groupNames or conv in self.detectedGroupNames) else (
-                    self.verifiedChatKind.get(conv) or self._verifyChatKindFromTitleBar(chatCap, chatLayout, conv)
-                )
-                if self.allows(conv, kind):
+                kind = self._verifyChatKindFromTitleBar(chatCap, chatLayout, conv)
+                if kind and self.allows(conv, kind):
+                    self._readKinds[conv] = kind
                     msg = self._buildOtherMessage(
                         conv, kind, "", chatCap, chatLayout, avatars, trailingOther, cropRect, otherHash
                     )
@@ -1415,45 +1976,80 @@ class VisualWeChatAdapter:
                 break
         return messages
 
+    @staticmethod
+    def _sessionAvatarHash(capture, layout, row):
+        # 标题可能被省略成相同的前缀。取头像中心，避开角标、时间和消息预览。
+        s = layout.scale
+        x = layout.sessionLeft + int(33 * s)
+        y = row.rowCenterY
+        radius = int(10 * s)
+        return _regionFingerprint(capture, x - radius, y - radius, x + radius, y + radius, step=3)
+
+    def _excludedGroupName(self, capture, layout, row):
+        entry = self._excludedGroups.get(row.titleHash)
+        if entry and entry[1] == self._sessionAvatarHash(capture, layout, row):
+            return entry[0]
+        return None
+
+    def _rememberExcludedGroup(self, capture, layout, row, name, verified=False):
+        if not row.titleHash or self.allows(name, "group"):
+            return
+        if not verified:
+            matched = self._matchKnownName(name)
+            if self.allows(matched, "group"):
+                return
+        self._excludedGroups[row.titleHash] = (name, self._sessionAvatarHash(capture, layout, row))
+
     def _processUnreadRows(self, handle, capture, layout, unreadRows, scanAllowed, epochGuard, scrolledSteps=0, topFp=None):
         """处理当前视口内检测到的红点会话行，返回 (消息列表, 是否已处理并恢复顶部)。"""
         messages = []
         restoredTop = False
         for row in unreadRows:
-            if not epochGuard():
+            if self.isPhonePaused() or not epochGuard():
                 break
-            if row.rowHash in self.skippedHashes:
+            excluded = self._excludedGroupName(capture, layout, row)
+            if excluded:
+                self._observeUnreadTitle(row.titleHash, excluded)
                 continue
-            # 0-API 名字墨迹快滤：已认过名字的非白名单群、系统会话、免@群无红字@我或监测中会话直接跳过
+            if row.titleHash in self._excludedGroups:
+                # 同名不同头像时，旧行缓存可能仍命中（原行哈希不包含头像中心）。
+                self._excludedGroups.pop(row.titleHash)
+                self.skippedHashes.discard(row.rowHash)
+                self.rowMetaCache.pop(row.rowHash, None)
+                self.titleIdentityCache.pop(row.titleHash, None)
+            if row.rowHash in self.skippedHashes:
+                if row.titleHash:
+                    known = self.titleIdentityCache.get(row.titleHash)
+                    if known is not None:
+                        self._observeUnreadTitle(row.titleHash, known["name"])
+                continue
+            # 临时限制（如回复次数上限）只在当前接管周期生效。
             if row.titleHash:
                 known = self.titleIdentityCache.get(row.titleHash)
-                if known is not None:
+                if known is not None and known["name"] in (self.groupNames | self.privateNames | systemChats):
                     kName, kKind = known["name"], known["kind"]
-                    if kName in self.phoneWatches:
-                        continue
+                    self._observeUnreadTitle(row.titleHash, kName)
                     if not self.allows(kName) or not scanAllowed(kName) or not self.allows(kName, kKind):
                         self.skippedHashes.add(row.rowHash)
                         continue
-                    if kKind == "group" and kName not in self.alwaysReplyGroups and not row.hasRedMention:
-                        self.skippedHashes.add(row.rowHash)
-                        continue
+            negative = self._rowFailBackoff.get(row.rowHash)
+            if negative and time.monotonic() < negative[0]:
+                continue
             meta = self._identifyRow(capture, layout, row)
             if meta is None:
                 continue
             name, kind, mention, preview = meta["name"], meta["kind"], meta["mention"], meta["preview"]
-            if name in self.phoneWatches:
-                # 正在 2 分钟手机监测期内：不点开该会话以免抢掉手机端未读提醒
-                continue
             if not meta.get("unread", True):
-                log(f"视觉跳过：「{name}」头像本身偏红，并非真实未读角标。")
-                self.skippedHashes.add(row.rowHash)
-                self.ignoredPreviews[name] = preview
+                log(f"视觉暂未确认「{name}」红点，若仍存在将在 30 秒后复查。")
                 continue
+            self._observeUnreadTitle(row.titleHash, name)
             if preview and self.ignoredPreviews.get(name) == preview:
                 self.skippedHashes.add(row.rowHash)
                 continue
             if not self.allows(name) or not scanAllowed(name) or not self.allows(name, kind):
-                log(f"视觉跳过未读：「{name}」({kind}) -> 不在接管范围或系统会话。")
+                log(f"视觉跳过未读：「{name}」({kind}, {meta.get('source', '识图')}) -> 不在接管范围或系统会话。")
+                if kind == "group":
+                    self._rememberExcludedGroup(capture, layout, row, name)
                 self.skippedHashes.add(row.rowHash)
                 continue
             if kind == "group" and name not in self.alwaysReplyGroups:
@@ -1465,40 +2061,58 @@ class VisualWeChatAdapter:
                     log(f"视觉跳过未读：「{name}」(group) -> 预览为 @所有人，忽略。")
                     self.skippedHashes.add(row.rowHash)
                     continue
-            log(f"视觉发现未读：「{name}」({kind}, @我={mention}) -> 正在打开读取。")
 
-            # 点击打开该会话
-            clickX = (layout.sessionLeft + layout.splitterX) // 2
-            self._clickInWindow(handle, capture, clickX, row.rowCenterY)
-            time.sleep(0.35)
-            _, chatCap, chatLayout = self._captureAndLayout()
+            # OCR 期间列表可能重排或已被手机读掉，旧坐标不能用于点击。
+            freshHandle, freshCap, freshLayout = self._captureAndLayout()
+            if freshHandle != handle or freshCap is None or not epochGuard():
+                break
+            if not any(r.rowHash == row.rowHash and r.rowCenterY == row.rowCenterY
+                       for r in findUnreadRows(freshCap, freshLayout)):
+                log(f"识别后「{name}」会话行已变化，本轮未点击，将重新定位。")
+                break
+            log(f"视觉发现未读：「{name}」({kind}, {meta.get('source', '识图')}, @我={mention}) -> 正在打开读取。")
+            # 点击打开该会话（提前登记为本程序点击，避免被红点消失检测误判为手机已读）
+            self._markBotTouched(name, row.titleHash)
+            clickX = (freshLayout.sessionLeft + freshLayout.splitterX) // 2
+            self._clickInWindow(handle, freshCap, clickX, row.rowCenterY)
+            # 此时红点可能已清零，必须在离开会话前重试加载中的空白帧。
+            for delay in (0.35, 0.3, 0.5):
+                time.sleep(delay)
+                if not epochGuard():
+                    return [], restoredTop
+                _, chatCap, chatLayout = self._captureAndLayout()
+                avatars = scanMessageAvatars(chatCap, chatLayout) if chatCap is not None else []
+                if avatars:
+                    break
             if chatCap is None or chatLayout is None:
-                continue
+                log("视觉读取失败：打开会话后连续截图失败。")
+                break
             if scrolledSteps == 0:
                 self.lastRowY[name] = row.rowCenterY
 
-            # 未登记在 privateChats 的会话：通过右侧标题栏二次核验是否为白名单外群聊
-            if kind == "friend" and name not in self.privateNames:
-                actualKind = self._verifyChatKindFromTitleBar(chatCap, chatLayout, name)
+            # 只接受可核对的标题原文，不把模型的一次群聊猜测永久绑定到名字。
+            actualKind = self._verifyChatKindFromTitleBar(chatCap, chatLayout, name)
+            if actualKind is None or not self.allows(name, actualKind) or (kind == "group" and actualKind != kind):
                 if actualKind == "group":
-                    kind = "group"
-                    self.rowMetaCache.pop(row.rowHash, None)
-                    if row.titleHash:
-                        self.titleIdentityCache[row.titleHash] = {"name": name, "kind": "group"}
-                    if not self.allows(name, "group"):
-                        log(f"视觉二次拦截：「{name}」标题栏显示为白名单外群聊，已跳过。")
-                        self.skippedHashes.add(row.rowHash)
-                        self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
-                        restoredTop = scrolledSteps > 0
-                        if restoredTop:
-                            break
-                        continue
+                    self._rememberExcludedGroup(freshCap, freshLayout, row, name, verified=True)
+                log(f"标题复核未通过：「{name}」列表类型={kind}，标题类型={actualKind or '未确认'}，本次不回复。")
+                self.rowMetaCache.pop(row.rowHash, None)
+                self.titleIdentityCache.pop(row.titleHash, None)
+                self._rowFailBackoff[row.rowHash] = (time.monotonic() + 10, 0)
+                self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
+                return [], scrolledSteps > 0
+            kind = actualKind
+            if kind == "friend" and getattr(chatLayout, "isServiceMenu", False) and name not in self.privateNames:
+                log(f"视觉跳过：「{name}」检测到服务号/公众号底部菜单栏（无聊天输入框），已自动排除。")
+                if row.titleHash:
+                    self._excludedGroups[row.titleHash] = (name, self._sessionAvatarHash(freshCap, freshLayout, row))
+                self.skippedHashes.add(row.rowHash)
+                self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
+                return [], scrolledSteps > 0
+            self._readKinds[name] = kind
 
-            avatars = scanMessageAvatars(chatCap, chatLayout)
             if not avatars:
                 log(f"视觉跳过：「{name}」右侧消息区未检测到消息头像。")
-                self.skippedHashes.add(row.rowHash)
-                self.ignoredPreviews[name] = preview
                 self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
                 restoredTop = scrolledSteps > 0
                 if restoredTop:
@@ -1511,10 +2125,21 @@ class VisualWeChatAdapter:
                 if avatars[-1][2] == "other"
                 else ([], None, "")
             )
-            latestSelf = self._extractLatestSelfBubble(name, chatCap, chatLayout, avatars)
+            baselineOnly = name not in self._sampledChats and bool(trailingOther)
+            latestSelf = self._extractLatestSelfBubble(name, chatCap, chatLayout, avatars, baselineOnly=baselineOnly)
+            if latestSelf is None and any(a[2] == "self" for a in avatars):
+                log(f"视觉跳过：「{name}」无法核验己方气泡，已中止本次回复。")
+                self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
+                restoredTop = scrolledSteps > 0
+                if restoredTop:
+                    break
+                continue
+            self._sampledChats.add(name)
             if latestSelf is not None:
-                selfText, selfFp, selfSig = latestSelf
-                if not self._isExpectedSelf(name, selfText, selfFp, selfSig):
+                selfText, selfFp, selfSig, selfInk = latestSelf
+                if baselineOnly:
+                    self.acknowledgedSelf[name] = latestSelf
+                if not self._isExpectedSelf(name, selfText, selfFp, selfSig, selfInk):
                     self.skippedHashes.add(row.rowHash)
                     if preview:
                         self.ignoredPreviews[name] = preview
@@ -1525,6 +2150,7 @@ class VisualWeChatAdapter:
                         selfSig,
                         otherHash,
                         f"「{name}」上一句己方发言不是助手所发",
+                        selfInk=selfInk,
                     )
                     self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
                     restoredTop = scrolledSteps > 0
@@ -1587,24 +2213,37 @@ class VisualWeChatAdapter:
         self._syncEpoch(epochGuard)
         if not epochGuard():
             return []
+        savedCursor, startSeq = self._captureExternalCursor()
+        try:
+            return self._pollInner(scanAllowed, epochGuard)
+        finally:
+            self._restoreExternalCursor(savedCursor, startSeq)
+
+    def _pollInner(self, scanAllowed, epochGuard):
+        stashed, self.stash = getattr(self, "stash", []), []
         handle, capture, layout = self._captureAndLayout()
         if capture is None or layout is None:
-            return []
+            return stashed
 
         unreadRows = findUnreadRows(capture, layout)
         if not self.initialized:
             self.initialized = True
-            self._ensureParkY(capture, layout)
             self._nextScrollScan = 0.0
             if not self.replyExistingUnread:
                 for row in unreadRows:
                     self.skippedHashes.add(row.rowHash)
                 log(f"免 UIA 视觉模式已启动（跳过已有 {len(unreadRows)} 个红点会话），等待新消息。")
-                return []
+                return stashed
             log(f"免 UIA 视觉模式已启动，检测到当前 {len(unreadRows)} 个未读红点会话。")
+
+        self._detectVisualBadgeVanished(capture, layout, unreadRows)
+        if time.monotonic() < self.replyResumeAt:
+            return stashed
 
         if self.phoneWatches:
             watchMsgs = self._checkExpiredWatches(handle, capture, layout, scanAllowed, epochGuard)
+            if self.isPhonePaused():
+                return []
             if watchMsgs or not epochGuard():
                 return watchMsgs
             handle, capture, layout = self._captureAndLayout()
@@ -1612,8 +2251,12 @@ class VisualWeChatAdapter:
                 return []
             unreadRows = findUnreadRows(capture, layout)
 
+        if self.isPhonePaused():
+            return []
+
         messages, _ = self._processUnreadRows(handle, capture, layout, unreadRows, scanAllowed, epochGuard)
-        if messages or self._phoneReason or not epochGuard():
+        messages = stashed + messages
+        if messages or self.isPhonePaused() or not epochGuard():
             return messages
 
         # 周期性向下滚动会话列表，发现被置顶会话挤出首屏的未读红点
@@ -1649,7 +2292,7 @@ class VisualWeChatAdapter:
                         scrolledSteps=scrolledSteps,
                         topFp=topFp,
                     )
-                    if pageMsgs or self._phoneReason or restoredTop:
+                    if pageMsgs or self.isPhonePaused() or restoredTop:
                         messages.extend(pageMsgs)
                         break
                 self._scrollBaselineDone = True
@@ -1704,6 +2347,7 @@ class VisualWeChatAdapter:
             y += rowH
 
         rows = [self._makeRowAt(capture, layout, y) for y in candidates]
+        rows = [row for row in rows if not self._excludedGroupName(capture, layout, row)]
 
         # 第 1 遍：仅靠本地名字墨迹缓存 0-API 定位目标会话
         for row in rows:
@@ -1713,23 +2357,51 @@ class VisualWeChatAdapter:
                     self.lastRowY[conversation] = row.rowCenterY
                 return row.rowCenterY
 
-        # 第 2 遍：仅对尚未认识的未知行调识图 API，跳过已确认属于其他人的行
+        # 第 2 遍：优先仅用本地 RapidOCR 扫描未知行，不因上方个别难认备注触发远程识图或被 _visionResumeAt 卡死
         for row in rows:
             known = self.titleIdentityCache.get(row.titleHash) if row.titleHash else None
             if known and known["name"] != conversation:
                 continue
-            meta = self._identifyRow(capture, layout, row)
+            meta = self._identifyRow(capture, layout, row, allowRemote=False)
             if meta and meta["name"] == conversation:
                 if useSavedHint:
                     self.lastRowY[conversation] = row.rowCenterY
                 return row.rowCenterY
+
+        # 第 3 遍：本地 OCR 未找到且远程视觉接口未处于退避期时，才对剩余未知行调用视觉接口
+        if time.monotonic() >= self._visionResumeAt:
+            for row in rows:
+                known = self.titleIdentityCache.get(row.titleHash) if row.titleHash else None
+                if known and known["name"] != conversation:
+                    continue
+                if row.rowHash in self.rowMetaCache:
+                    continue
+                meta = self._identifyRow(capture, layout, row, allowRemote=True)
+                if meta and meta["name"] == conversation:
+                    if useSavedHint:
+                        self.lastRowY[conversation] = row.rowCenterY
+                    return row.rowCenterY
+        return None
+
+    def _refreshLocatedRow(self, handle, capture, layout, rowY, epochGuard):
+        # 发送和到期核验共用：识图耗时期间会话可能换位，必须再次匹配标题或整行。
+        before = self._makeRowAt(capture, layout, rowY)
+        freshHandle, freshCap, freshLayout = self._captureAndLayout()
+        if freshHandle != handle or freshCap is None or not epochGuard():
+            return None
+        after = self._makeRowAt(freshCap, freshLayout, rowY)
+        if before.rowHash == after.rowHash or (before.titleHash and before.titleHash == after.titleHash):
+            return rowY, freshCap, freshLayout
         return None
 
     def _locateConversationY(self, handle, capture, layout, conversation, epochGuard=lambda: True):
         """确认目标会话当前在会话列表中的精确纵坐标（首屏找不到时支持向下滚动查找）。"""
         rowY = self._findConversationInCurrentPage(capture, layout, conversation, useSavedHint=True)
         if rowY is not None:
-            return rowY, capture, layout, 0, None
+            fresh = self._refreshLocatedRow(handle, capture, layout, rowY, epochGuard)
+            if fresh:
+                return (*fresh, 0, None)
+            return None, capture, layout, 0, None
         if self.scrollPages <= 0:
             return None, capture, layout, 0, None
 
@@ -1745,7 +2417,10 @@ class VisualWeChatAdapter:
             scrolledSteps += 1
             rowY = self._findConversationInCurrentPage(curCap, curLayout, conversation, useSavedHint=False)
             if rowY is not None:
-                return rowY, curCap, curLayout, scrolledSteps, topFp
+                fresh = self._refreshLocatedRow(handle, curCap, curLayout, rowY, epochGuard)
+                if fresh:
+                    return (*fresh, scrolledSteps, topFp)
+                break
 
         if scrolledSteps > 0:
             self._scrollSessionToTop(handle, curCap, curLayout, topFp, scrolledSteps)
@@ -1753,8 +2428,15 @@ class VisualWeChatAdapter:
 
     def send(self, conversation, reply, epochGuard):
         self._syncEpoch(epochGuard)
-        if not reply or not epochGuard():
+        if self.isPhonePaused() or not reply or not epochGuard():
             return False
+        savedCursor, startSeq = self._captureExternalCursor()
+        try:
+            return self._sendInner(conversation, reply, epochGuard)
+        finally:
+            self._restoreExternalCursor(savedCursor, startSeq)
+
+    def _sendInner(self, conversation, reply, epochGuard):
         handle, capture, layout = self._captureAndLayout()
         if capture is None or layout is None:
             log("视觉发送失败：无法截取微信主窗口。")
@@ -1767,6 +2449,7 @@ class VisualWeChatAdapter:
             log(f"视觉发送已中止：在当前会话列表中未能确认「{conversation}」，避免发错人。")
             return False
 
+        self._markBotTouched(conversation)
         clickX = (locLayout.sessionLeft + locLayout.splitterX) // 2
         self._clickInWindow(handle, locCap, clickX, rowY)
         time.sleep(0.35)
@@ -1776,13 +2459,27 @@ class VisualWeChatAdapter:
                 self._scrollSessionToTop(handle, locCap, locLayout, topFp, scrolledSteps)
             return False
 
+        expectedKind = self._readKinds.get(conversation)
+        if expectedKind and self._verifyChatKindFromTitleBar(chatCap, chatLayout, conversation) != expectedKind:
+            log(f"视觉发送中止：「{conversation}」当前标题或类型与读取时不一致。")
+            self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
+            return False
+        if getattr(chatLayout, "isServiceMenu", False) and conversation not in self.privateNames:
+            log(f"视觉发送中止：「{conversation}」为服务号/公众号菜单页，无聊天输入框。")
+            self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
+            return False
+
         # 发送前再次核对“上一句己方发言”是否为助手上一句 s（即使对方之后又发了消息也能拦住）
         beforeAvatars = scanMessageAvatars(chatCap, chatLayout)
         if beforeAvatars:
             latestSelf = self._extractLatestSelfBubble(conversation, chatCap, chatLayout, beforeAvatars)
+            if latestSelf is None and any(a[2] == "self" for a in beforeAvatars):
+                log(f"视觉发送已中止：「{conversation}」暂未能核验上一句己方气泡。")
+                self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
+                return False
             if latestSelf is not None:
-                selfText, selfFp, selfSig = latestSelf
-                if not self._isExpectedSelf(conversation, selfText, selfFp, selfSig):
+                selfText, selfFp, selfSig, selfInk = latestSelf
+                if not self._isExpectedSelf(conversation, selfText, selfFp, selfSig, selfInk):
                     _, _, otherHash = (
                         self._trailingOtherCrop(chatCap, chatLayout, beforeAvatars)
                         if beforeAvatars[-1][2] == "other"
@@ -1795,13 +2492,30 @@ class VisualWeChatAdapter:
                         selfSig,
                         otherHash,
                         f"发送前检测到「{conversation}」上一句己方发言不是助手所发",
+                        selfInk=selfInk,
                     )
                     self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
                     return False
 
-        if not epochGuard():
+        allowTrailingBotSelf = conversation in self._stashedAfterBotSend
+        self._stashedAfterBotSend.discard(conversation)
+        if not beforeAvatars or (beforeAvatars[-1][2] != "other" and not allowTrailingBotSelf) or not epochGuard():
             self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
             return False
+
+        # 若在模型生成回复期间对方又追发了新消息（本次点击刚消掉红点），先暂存进 stash 供下一轮继续回复
+        stashedFollowUp = False
+        if beforeAvatars[-1][2] == "other" and self.lastMsgHash.get(conversation):
+            trOther, crRect, curOtherHash = self._trailingOtherCrop(chatCap, chatLayout, beforeAvatars)
+            if trOther and crRect and curOtherHash and curOtherHash != self.lastMsgHash.get(conversation):
+                actualKind = expectedKind or ("group" if conversation in self.groupNames else "friend")
+                followMsg = self._buildOtherMessage(
+                    conversation, actualKind, "", chatCap, chatLayout, beforeAvatars, trOther, crRect, curOtherHash
+                )
+                self.lastMsgHash[conversation] = curOtherHash
+                if followMsg is not None:
+                    self.stash.append(followMsg)
+                    stashedFollowUp = True
 
         # 发送前快照聊天区与输入框区域，用于确认粘贴和发送真的生效
         scale = chatLayout.scale
@@ -1818,7 +2532,7 @@ class VisualWeChatAdapter:
             chatLayout.oy + chatLayout.ch - int(48 * scale),
         )
         msgBeforeHash = _regionFingerprint(chatCap, *msgBox)
-        inBeforeHash = _regionFingerprint(chatCap, *inBox)
+        inBeforeHash = _fineRegionFingerprint(chatCap, *inBox, scale=scale)
 
         if not setClipboardText(reply):
             log("视觉发送失败：写入剪贴板失败。")
@@ -1832,17 +2546,58 @@ class VisualWeChatAdapter:
             chatLayout.oy + chatLayout.ch - int(78 * scale),
         ]
         pasted = False
+        pasteCap = None
+        pasteLayout = None
+        usedInputY = candidateYs[0]
         for idxY, inputY in enumerate(candidateYs):
             if idxY > 0 and abs(inputY - candidateYs[0]) < int(14 * scale):
                 continue
+            usedInputY = inputY
             self._clickInWindow(handle, chatCap, inputX, inputY)
             time.sleep(0.12)
             self._sendCtrlV()
             time.sleep(0.18)
-            _, pasteCap, _ = self._captureAndLayout()
-            if pasteCap is not None and _regionFingerprint(pasteCap, *inBox) != inBeforeHash:
+            _, pasteCap, pasteLayout = self._captureAndLayout()
+            if pasteCap is not None and _fineRegionFingerprint(pasteCap, *inBox, scale=scale) != inBeforeHash:
                 pasted = True
                 break
+
+        if not pasted:
+            self._sendClearInput()
+            log(f"视觉发送未确认粘贴：「{conversation}」，已清空草稿并中止发送。")
+            self._park(handle, chatCap, chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
+            return False
+
+        # 粘贴后若人工打断或聊天区底部刚出现新的己方手机发言，立即清空输入框避免残留草稿
+        pasteAvatars = scanMessageAvatars(pasteCap, pasteLayout or chatLayout) if pasteCap is not None else []
+        phoneSentDuringPaste = bool(
+            pasteAvatars
+            and pasteAvatars[-1][2] == "self"
+            and (not allowTrailingBotSelf or len(pasteAvatars) > len(beforeAvatars))
+        )
+        if not epochGuard() or phoneSentDuringPaste:
+            self._sendClearInput()
+            if phoneSentDuringPaste:
+                latestAfter = self._extractLatestSelfBubble(conversation, pasteCap, pasteLayout or chatLayout, pasteAvatars)
+                if latestAfter is not None:
+                    self._startOrRestartWatch(
+                        conversation,
+                        latestAfter[0],
+                        latestAfter[1],
+                        latestAfter[2],
+                        "",
+                        f"发送瞬间检测到「{conversation}」出现新的己方手机发言",
+                        selfInk=latestAfter[3],
+                    )
+                else:
+                    self.phoneCooldownUntil = max(self.phoneCooldownUntil, time.monotonic() + self.phoneWatchSeconds)
+                    self._cooldownActive = True
+                    log(
+                        f"检测到手机在线（发送瞬间「{conversation}」出现新的己方发言），"
+                        f"已清空草稿并暂停全部会话自动回复 {self.phoneWatchSeconds:g} 秒。"
+                    )
+            self._park(handle, pasteCap or chatCap, pasteLayout or chatLayout, scrolledSteps=scrolledSteps, topFp=topFp)
+            return False
 
         self._sendEnterKey()
         time.sleep(0.45)
@@ -1851,9 +2606,17 @@ class VisualWeChatAdapter:
         if afterCap is not None and afterLayout is not None:
             afterAvatars = scanMessageAvatars(afterCap, afterLayout)
             msgAfterHash = _regionFingerprint(afterCap, *msgBox)
-            sentNow = (msgAfterHash != msgBeforeHash) and bool(afterAvatars and afterAvatars[-1][2] == "self")
-            # 若回车后聊天区尚未出现己方新消息，兜底点击右下角“发送”按钮
-            if not sentNow:
+            inAfterHash = _fineRegionFingerprint(afterCap, *inBox, scale=scale)
+            sentNow = bool(afterAvatars and afterAvatars[-1][2] == "self") and (
+                msgAfterHash != msgBeforeHash or inAfterHash == inBeforeHash
+            )
+            # 若回车后聊天区尚未出现己方新消息且输入框仍有粘贴内容，兜底点击右下角“发送”按钮
+            if (
+                not sentNow
+                and not (afterAvatars and afterAvatars[-1][2] == "self" and msgAfterHash != msgBeforeHash)
+                and inAfterHash != inBeforeHash
+                and epochGuard()
+            ):
                 btnX = afterLayout.ox + afterLayout.cw - int(50 * scale)
                 btnY = afterLayout.oy + afterLayout.ch - int(31 * scale)
                 self._clickInWindow(handle, afterCap, btnX, btnY)
@@ -1862,9 +2625,14 @@ class VisualWeChatAdapter:
                 if afterCap is not None and afterLayout is not None:
                     afterAvatars = scanMessageAvatars(afterCap, afterLayout)
                     msgAfterHash = _regionFingerprint(afterCap, *msgBox)
-                    sentNow = (msgAfterHash != msgBeforeHash) and bool(afterAvatars and afterAvatars[-1][2] == "self")
+                    inAfterHash = _fineRegionFingerprint(afterCap, *inBox, scale=scale)
+                    sentNow = bool(afterAvatars and afterAvatars[-1][2] == "self") and (
+                        msgAfterHash != msgBeforeHash or inAfterHash == inBeforeHash
+                    )
 
             if sentNow:
+                if stashedFollowUp:
+                    self._stashedAfterBotSend.add(conversation)
                 cleaned = reply.strip()
                 self.recordBotReply(conversation, cleaned)
                 sentBox = self._tightSelfBubbleBox(afterCap, afterLayout, afterAvatars, len(afterAvatars) - 1)
@@ -1872,22 +2640,23 @@ class VisualWeChatAdapter:
                     sentFp = _regionFingerprint(
                         afterCap, *sentBox, step=max(2, int(3 * afterLayout.scale))
                     )
-                    sentSig = computeAvatarSignature(afterCap, *sentBox)
+                    sentInk = _selfBubbleInkFingerprint(afterCap, sentBox, afterLayout.scale)
                     self.lastBotSelfHash[conversation] = sentFp
                     self.lastSelfHash[conversation] = sentFp
-                    if sentSig is not None:
-                        self.lastBotSelfSig[conversation] = (
-                            sentSig,
-                            sentBox[2] - sentBox[0],
-                            sentBox[3] - sentBox[1],
-                        )
-                    self._cacheSelfBubbleText(sentFp, cleaned)
+                    if sentInk:
+                        self.lastBotSelfInk[conversation] = sentInk
+                    self._cacheSelfBubbleText(sentFp, cleaned, sentInk)
                 nowMono = time.monotonic()
                 self.botSentAt[conversation] = nowMono
                 self.lastAnyBotSentAt = nowMono
                 self._park(handle, afterCap, afterLayout, scrolledSteps=scrolledSteps, topFp=topFp)
                 return True
 
+            # 发送未确认生效且输入框仍留有草稿时主动清空，防止留下 [草稿] 卡死后续发送
+            if inAfterHash != inBeforeHash and epochGuard():
+                self._clickInWindow(handle, afterCap, inputX, usedInputY)
+                time.sleep(0.08)
+                self._sendClearInput()
             fgOk = user32.GetForegroundWindow() == handle
             log(
                 f"视觉发送未确认生效：「{conversation}」(pasted={pasted}, fg={fgOk}, "

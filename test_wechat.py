@@ -7,7 +7,9 @@
     python test_wechat.py silent 文件传输助手 测试静默    # 测试全程不弹窗、不抢焦点的静默收发能力
     python test_wechat.py vision 示例群聊               # 裁剪该会话最近一张图片/表情包，测试多模态看图回复（不发送到微信）
     python test_wechat.py visual                        # 免 UIA 视觉模式诊断（窗口布局、红点检测、左右头像识别）
-    python test_wechat.py api                           # 用 config.json 调一次 DeepSeek
+    python test_wechat.py models                        # 列出当前配置的 API 网关支持的可用模型列表
+    python test_wechat.py api                           # 用 config.json 调一次大模型接口并打印用量
+    python test_wechat.py gateway                       # 仅用合成色块和固定文字测试三条接口路径
 """
 
 import argparse
@@ -248,15 +250,12 @@ def cmdVision(config, name):
         page.finish()
 
     async def ask():
-        async with AsyncOpenAI(
-            api_key=key,
-            base_url=config.get("deepseekBaseUrl", "https://api.deepseek.com"),
-            timeout=config["requestTimeout"],
-            max_retries=0,
-        ) as client:
-            response = await client.chat.completions.create(
-                model=config["deepseekModel"],
-                messages=[
+        from core import apiExtraBody, getBaseUrl
+        async with AsyncOpenAI(api_key=key, base_url=getBaseUrl(config),
+                               timeout=config["requestTimeout"], max_retries=0) as client:
+            kwargs = {
+                "model": config["deepseekModel"],
+                "messages": [
                     {"role": "system", "content": config["systemPrompt"]},
                     {
                         "role": "user",
@@ -266,15 +265,18 @@ def cmdVision(config, name):
                         ],
                     },
                 ],
-                extra_body={"thinking": {"type": "disabled"}},
-            )
+            }
+            extra = apiExtraBody(config)
+            if extra:
+                kwargs["extra_body"] = extra
+            response = await client.chat.completions.create(**kwargs)
             return response.choices[0].message.content
 
     try:
         print("助手看图回复：", asyncio.run(ask()))
         return 0
     except Exception as error:
-        print(f"DeepSeek 多模态调用失败：{type(error).__name__}: {error}")
+        print(f"多模态接口调用失败：{type(error).__name__}: {error}")
         return 1
 
 
@@ -322,36 +324,107 @@ def cmdVisual(config):
     return 0
 
 
+def cmdModels(config):
+    from core import getApiKey, getBaseUrl
+    from openai import OpenAI
+
+    key = getApiKey(config)
+    if not key:
+        print("没有 API Key（config.json 的 deepseekApiKey 或环境变量 DEEPSEEK_API_KEY）。")
+        return 1
+    baseUrl = getBaseUrl(config)
+    print(f"正在查询可用模型列表：{baseUrl}/models")
+    try:
+        client = OpenAI(api_key=key, base_url=baseUrl, timeout=config["requestTimeout"], max_retries=0)
+        models = client.models.list()
+        ids = sorted({m.id for m in models.data if getattr(m, "id", None)})
+        print(f"共获取 {len(ids)} 个模型：")
+        for mid in ids:
+            print(f"  - {mid}")
+        return 0
+    except Exception as error:
+        print(f"查询模型列表失败：{type(error).__name__}: {error}")
+        return 1
+
+
+def cmdGateway(config):
+    """不连接微信，不读取聊天记录、联系人或人设。"""
+    import base64
+    import time
+    from core import apiExtraBody, formatApiError
+    from visual_adapter import VisualWeChatAdapter
+    from wechat import encodeRgbPng
+
+    backend = VisualWeChatAdapter(config)
+    png = encodeRgbPng(240, 72, [b"\xfa\x51\x51" * 240] * 72)
+    image = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    blocks = [
+        {"type": "text", "text": "请用英文说出图片颜色，只输出一个英文单词。"},
+        {"type": "image_url", "image_url": {"url": image}},
+    ]
+    mainModel = config["deepseekModel"]
+    visionModel = config.get("visionModel") or mainModel
+    failures = 0
+    with backend.visionClient as client:
+        for label, model, content, expected in (
+            ("文字回复", mainModel, "仅输出 OK", "ok"),
+            ("视觉识图", visionModel, blocks, "red"),
+            ("带图回复", mainModel, blocks, "red"),
+        ):
+            started = time.monotonic()
+            messages = [{"role": "user", "content": content}]
+            try:
+                if label == "视觉识图":
+                    response = backend._visionRequest(messages, maxTokens=160)
+                else:
+                    response = client.chat.completions.create(
+                        model=model, messages=messages, extra_body=apiExtraBody(config),
+                    )
+                answer = (response.choices[0].message.content or "").strip().lower().rstrip("。.")
+                if answer != expected:
+                    raise ValueError("接口返回成功，但结果为空或未通过内容校验")
+                status = "通过"
+            except Exception as error:
+                failures += 1
+                status = formatApiError(error)
+            print(f"{label} {model}  {time.monotonic() - started:.1f}s  {status}", flush=True)
+    return int(bool(failures))
+
+
 def cmdApi(config):
     import asyncio
-    from core import getApiKey
+    from core import apiExtraBody, getApiKey, getBaseUrl
     from openai import AsyncOpenAI
 
     key = getApiKey(config)
     if not key:
-        print("没有 DeepSeek API Key（config.json 的 deepseekApiKey 或环境变量 DEEPSEEK_API_KEY）。")
+        print("没有 API Key（config.json 的 deepseekApiKey 或环境变量 DEEPSEEK_API_KEY）。")
         return 1
+    baseUrl = getBaseUrl(config)
+    print(f"测试接口：{baseUrl} | 模型：{config['deepseekModel']} | extra_body={apiExtraBody(config)}")
 
     async def ask():
-        async with AsyncOpenAI(
-            api_key=key,
-            base_url=config.get("deepseekBaseUrl", "https://api.deepseek.com"),
-            timeout=config["requestTimeout"],
-            max_retries=0,
-        ) as client:
-            response = await client.chat.completions.create(
-                model=config["deepseekModel"],
-                messages=[{"role": "system", "content": config["systemPrompt"]},
-                          {"role": "user", "content": "在吗"}],
-                extra_body={"thinking": {"type": "disabled"}},
-            )
-            return response.choices[0].message.content
+        async with AsyncOpenAI(api_key=key, base_url=baseUrl,
+                               timeout=config["requestTimeout"], max_retries=0) as client:
+            kwargs = {
+                "model": config["deepseekModel"],
+                "messages": [{"role": "system", "content": config["systemPrompt"]},
+                             {"role": "user", "content": "在吗"}],
+            }
+            extra = apiExtraBody(config)
+            if extra:
+                kwargs["extra_body"] = extra
+            response = await client.chat.completions.create(**kwargs)
+            return response.choices[0].message.content, getattr(response, "usage", None)
 
     try:
-        print("DeepSeek 回复：", asyncio.run(ask()))
+        content, usage = asyncio.run(ask())
+        print("模型回复：", content)
+        if usage is not None:
+            print("Token 用量：", usage)
         return 0
     except Exception as error:
-        print(f"DeepSeek 调用失败：{type(error).__name__}: {error}")
+        print(f"接口调用失败：{type(error).__name__}: {error}")
         return 1
 
 
@@ -369,10 +442,16 @@ def main():
     silent.add_argument("text")
     sub.add_parser("vision").add_argument("name")
     sub.add_parser("visual")
+    sub.add_parser("models")
     sub.add_parser("api")
+    sub.add_parser("gateway")
     args = parser.parse_args()
 
     config = readConfig()
+    if args.command == "gateway":
+        return cmdGateway(config)
+    if args.command == "models":
+        return cmdModels(config)
     if args.command == "api":
         return cmdApi(config)
     if args.command == "visual":

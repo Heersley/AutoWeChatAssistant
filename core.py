@@ -8,7 +8,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Hashable
 
-from openai import APIStatusError, AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, BadRequestError
 
 from memory_db import MemoryDB, startRemoteProfileSync
 
@@ -20,13 +20,22 @@ systemChats = {
 
 
 MaxImagesPerBatch = 4
+MaxRetryAgeSeconds = 180.0
 
-previewPrefixPattern = re.compile(r"^(?:(?:\[有人@我\]|\[草稿\]|\[\d+\+?条\])\s*)+")
-previewSenderExtractPattern = re.compile(r"^([^:\n：]{1,32}):\s+")
+nonSenderPreviewTokens = (
+    "[图片]", "[动画表情]", "[表情]", "[语音]", "[视频]", "[文件]",
+    "[链接]", "[聊天记录]", "[引用]", "[小程序]", "[音乐]", "[位置]", "[视频号]",
+    "[转账]", "[红包]", "[群公告]", "[服务通知]",
+)
+previewPrefixPattern = re.compile(
+    r"^(?:(?:\[?有人[@＠]我\]?|\[?草稿\]?|\[\d+\+?条\]?|\d+\+?条\])\s*)+"
+)
+previewSenderExtractPattern = re.compile(r"^([^:\n：]{1,32}?)\s*[:：]\s*(?=\S)")
+previewTimeCandidatePattern = re.compile(r"^(?:昨天|前天)?\s*\d{1,2}$")
 
 
 def stripPreviewPrefix(preview):
-    """剥离会话预览开头的 [有人@我]、[N条] 等界面标签，返回纯正文预览。"""
+    """剥离会话预览开头的 [有人@我]、[N条]（兼容 OCR 漏括号与全角＠）等界面标签，返回纯正文预览。"""
     text = (preview or "").strip()
     if not text:
         return ""
@@ -35,19 +44,27 @@ def stripPreviewPrefix(preview):
 
 
 def extractPreviewSender(preview):
-    """从群聊会话预览（如 '张三: 哈哈' 或 '[有人@我] 张三: ...'）中提取发送者昵称。"""
+    """从群聊会话预览（如 '张三: 哈哈'、'张三：哈哈' 或 '[2条]李四：...'）中提取发送者昵称。"""
     text = (preview or "").strip()
     if not text:
         return ""
     firstLine = text.splitlines()[0].strip()
-    if firstLine.startswith("[草稿]"):
+    if firstLine.startswith(("[草稿]", "草稿]")):
         return ""
     cleaned = previewPrefixPattern.sub("", firstLine).strip()
+    if not cleaned or any(cleaned.startswith(tok) for tok in nonSenderPreviewTokens):
+        return ""
     match = previewSenderExtractPattern.match(cleaned)
     if not match:
         return ""
     candidate = match.group(1).strip()
-    if not candidate or candidate.isdigit() or candidate.lower() in ("http", "https"):
+    if (
+        not candidate
+        or candidate.isdigit()
+        or previewTimeCandidatePattern.fullmatch(candidate)
+        or candidate.lower() in ("http", "https", "ftp", "mailto", "weixin")
+        or (candidate.startswith("[") and "]" not in candidate)
+    ):
         return ""
     return candidate
 
@@ -64,17 +81,17 @@ def _formatWithSender(kind, senderName, text):
 _punctTrans = str.maketrans({
     "，": ",", "。": ".", "！": "!", "？": "?", "：": ":", "；": ";",
     "～": "~", "（": "(", "）": ")", "“": '"', "”": '"', "‘": "'", "’": "'",
-    "＠": "@", "　": " ",
+    "＠": "@", "　": " ", "—": "-", "–": "-", "·": ".",
 })
 
 
 def normalizeMessageText(text):
     """归一化消息正文（去空白与全半角标点差异），用于比对气泡文本与助手上一句回复 s。"""
-    cleaned = (text or "").strip().translate(_punctTrans)
+    cleaned = (text or "").strip().replace("…", "...").translate(_punctTrans)
     return re.sub(r"\s+", "", cleaned)
 
 
-def sameMessageText(actual, expected):
+def sameMessageText(actual, expected, fuzzy=False):
     """判断实际己方消息文本是否与预期字符串（助手上一句 s 或已监测过期的旧发言）一致。"""
     a = normalizeMessageText(actual)
     b = normalizeMessageText(expected)
@@ -82,13 +99,47 @@ def sameMessageText(actual, expected):
         return False
     if a == b:
         return True
-    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
-    # 短消息（< 6 字）要求严格一致，避免把“好”和“好的”误判为同一句
-    if len(shorter) < 6:
+    if not fuzzy:
         return False
-    if len(shorter) >= 8 and shorter in longer:
-        return True
-    return SequenceMatcher(None, a, b).ratio() >= 0.88
+    # 仅视觉 OCR 模式允许极窄容错：长度 >= 10 且差值 <= 1 字、相似度 >= 0.92，防止漏检主人新回复
+    if min(len(a), len(b)) >= 10 and abs(len(a) - len(b)) <= 1:
+        return SequenceMatcher(None, a, b).ratio() >= 0.92
+    return False
+
+
+def formatApiError(error, limit=220):
+    """提取 OpenAI/兼容网关异常中的核心错误信息，避免前 80 字符被外层 JSON 键占满。"""
+    body = getattr(error, "body", None)
+    if getattr(error, "status_code", None) == 567 and isinstance(body, str) and "安全策略拦截" in body:
+        return "HTTP 567 请求被网关站点安全策略拦截，请联系站点管理员核查"
+    detail = ""
+    if isinstance(body, dict):
+        inner = body.get("error")
+        if isinstance(inner, dict):
+            msg = inner.get("message") or inner.get("msg") or ""
+            errType = inner.get("type") or inner.get("code") or ""
+            detail = f"{errType}: {msg}" if (errType and msg) else str(msg or inner)
+        elif body.get("message") or body.get("msg"):
+            detail = str(body.get("message") or body.get("msg"))
+    status = getattr(error, "status_code", None)
+    if detail:
+        prefix = f"HTTP {status} " if status else ""
+        text = f"{type(error).__name__}: {prefix}{detail}"
+    else:
+        text = f"{type(error).__name__}: {error}"
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def transientApiError(error):
+    return isinstance(error, APIConnectionError) or getattr(error, "status_code", None) in (408, 500, 502, 503, 504)
+
+
+def apiBackoffSeconds(error):
+    status = getattr(error, "status_code", None)
+    if status in (401, 403, 429, 567):
+        return 60
+    return 5 if transientApiError(error) else 0
 
 
 @dataclass
@@ -100,6 +151,8 @@ class PhoneWatch:
     watchedSelfSig: tuple[int, ...] | None = None
     watchedSelfTs: object = None
     otherSnapshot: object = None
+    watchedSelfInk: str = ""
+    verifyFailures: int = 0
 
 
 @dataclass(frozen=True)
@@ -125,6 +178,9 @@ class Batch:
     senderName: str = ""
     memoryParts: list[str] = field(default_factory=list)
     needsSummary: bool = False
+    senders: set[str] = field(default_factory=set)
+    createdAt: float = 0.0
+    retries: int = 0
 
 
 @dataclass
@@ -134,6 +190,7 @@ class PendingReply:
     summaryTask: asyncio.Task[str | None] | None = None
     kind: str = "friend"
     senderName: str = ""
+    batch: Batch | None = None
 
 
 @dataclass
@@ -146,6 +203,26 @@ class Conversation:
 
 def log(message):
     print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def getBaseUrl(config):
+    return (config.get("deepseekBaseUrl") or "https://api.deepseek.com").strip().rstrip("/")
+
+
+def apiExtraBody(config, model=None, modeKey="disableThinking"):
+    """按配置或目标模型决定是否附带关闭深度思考参数，兼容不同 OpenAI 网关与模型。"""
+    mode = config.get(modeKey, config.get("disableThinking", "auto"))
+    if mode is False:
+        return None
+    targetModel = (model or config.get("deepseekModel") or "").lower()
+    if mode is True:
+        if "qwen" in targetModel:
+            return {"chat_template_kwargs": {"enable_thinking": False}}
+        return {"thinking": {"type": "disabled"}}
+    baseUrl = getBaseUrl(config).lower()
+    if "deepseek" in baseUrl or "deepseek" in targetModel:
+        return {"thinking": {"type": "disabled"}}
+    return None
 
 
 def getApiKey(config):
@@ -218,15 +295,63 @@ def chatFilter(config):
 async def requestReply(client, config, contents, epochGuard):
     if not epochGuard():
         return None
-    response = await client.chat.completions.create(
-        model=config["deepseekModel"], messages=contents,
-        extra_body={"thinking": {"type": "disabled"}},
-    )
-    reply = (response.choices[0].message.content or "").strip()
+    extra = apiExtraBody(config)
+    kwargs = {
+        "model": config["deepseekModel"],
+        "messages": contents,
+        "max_tokens": 512 if extra else 4096,
+    }
+    if extra:
+        kwargs["extra_body"] = extra
+    reply = ""
+    for attempt in range(2):
+        try:
+            try:
+                response = await client.chat.completions.create(**kwargs)
+            except BadRequestError:
+                if "max_tokens" not in kwargs:
+                    raise
+                kwargs.pop("max_tokens", None)
+                response = await client.chat.completions.create(**kwargs)
+            reply = (response.choices[0].message.content or "").strip() if response.choices else ""
+            if reply:
+                break
+            if attempt:
+                raise ValueError("模型连续返回空回复")
+        except (APIConnectionError, APIStatusError) as error:
+            if attempt or not transientApiError(error):
+                raise
+        log("生成回复暂时失败或内容为空，2 秒后重试一次。")
+        await asyncio.sleep(2)
+        if not epochGuard():
+            return None
     if reply and epochGuard():
         await asyncio.sleep(random.uniform(config["minSendDelay"], config["maxSendDelay"]))
         return reply
     return None
+
+
+async def probeGatewayRecovery(client, config):
+    """在接口曾发生 567/429/5xx 熔断后执行极轻量恢复探测，探测通过前绝不继续打开新未读消红点。"""
+    if client is None:
+        return True
+    extra = apiExtraBody(config)
+    kwargs = {
+        "model": config["deepseekModel"],
+        "messages": [{"role": "user", "content": "OK"}],
+        "max_tokens": 16 if extra else 256,
+    }
+    if extra:
+        kwargs["extra_body"] = extra
+    try:
+        resp = await client.chat.completions.create(**kwargs)
+    except BadRequestError:
+        kwargs.pop("max_tokens", None)
+        resp = await client.chat.completions.create(**kwargs)
+    text = (resp.choices[0].message.content or "").strip() if getattr(resp, "choices", None) else ""
+    if not text:
+        raise ValueError("恢复探测返回空内容")
+    return True
 
 
 async def summarizeVisualBatch(client, config, images, fallbackText, epochGuard):
@@ -243,12 +368,15 @@ async def summarizeVisualBatch(client, config, images, fallbackText, epochGuard)
     )
     imageBlocks = [{"type": "image_url", "image_url": {"url": url}} for url in images]
     try:
-        response = await client.chat.completions.create(
-            model=config["deepseekModel"],
-            messages=[{"role": "user", "content": [{"type": "text", "text": prompt}, *imageBlocks]}],
-            extra_body={"thinking": {"type": "disabled"}},
-            max_tokens=120,
-        )
+        extra = apiExtraBody(config)
+        kwargs = {
+            "model": config["deepseekModel"],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, *imageBlocks]}],
+            "max_tokens": 120 if extra else 8192,
+        }
+        if extra:
+            kwargs["extra_body"] = extra
+        response = await client.chat.completions.create(**kwargs)
         summary = (response.choices[0].message.content or "").strip()
         summary = re.sub(r"\s+", " ", summary)
         return summary or None
@@ -308,6 +436,9 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
     inBackend = False
     botFocusedWechat = False
     nextPoll = 0.0
+    replyResumeAt = 0.0
+    apiOutage = False
+    probeTask = None
     resumeAt = 0.0
     lastPollError = None
 
@@ -316,6 +447,9 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
         return getter() if getter else (0, None)
 
     def getHistory(name):
+        if name in history and history[name] and isinstance(db, MemoryDB):
+            if not db.recentMessages(name, limit=1):
+                history[name].clear()
         if name not in history:
             saved = db.recentMessages(name, limit=contextLimit)
             history[name] = deque(
@@ -340,7 +474,7 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
     if onlyWhenPcIdle:
         log(f"等待键鼠空闲 {idleThreshold:g} 秒。")
     else:
-        log(f"后台接管模式（操作其他软件不影响回复；操作电脑或手机微信后暂停 {idleThreshold:g} 秒）。")
+        log(f"后台接管模式（操作其他软件不影响回复；操作电脑微信后暂停 {idleThreshold:g} 秒）。")
         if wasWechatFg and initOverWechat and initIdle < idleThreshold:
             resumeAt = time.monotonic() + (idleThreshold - initIdle)
             log(f"当前正在电脑端微信窗口中，切走或停止操作微信 {idleThreshold:g} 秒后开始接管。")
@@ -433,8 +567,10 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
         return allows(name) and (state is None or state.turns < replyLimit)
 
     async def pauseTakeover(message, cooldown=True):
-        nonlocal epochGuard, epochSyncSynthetic, resumeAt
+        nonlocal epochGuard, epochSyncSynthetic, resumeAt, probeTask
         epochActive[0] = False
+        await _cancelTask(probeTask)
+        probeTask = None
         await cancelReplies(states)
         states.clear()
         epochGuard = None
@@ -442,27 +578,16 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
         resumeAt = (time.monotonic() + idleThreshold) if cooldown else 0.0
         log(message)
 
-    def takePhoneActivity():
-        consumer = getattr(backend, "consumePhoneActivity", None)
-        return consumer() if consumer else None
-
-    async def handleWatchedChats():
-        consumer = getattr(backend, "consumeWatchedChats", None)
-        if not consumer:
-            return set()
-        watched = consumer() or []
-        affected = set()
-        for conv, _reason in watched:
-            affected.add(conv)
-            state = states.get(conv)
-            if state is not None:
-                if state.pending is not None:
-                    pending = state.pending
-                    state.pending = None
-                    await _cancelTask(pending.task)
-                    await _cancelTask(pending.summaryTask)
-                state.batches.clear()
-        return affected
+    async def phoneBlocksReplies():
+        hasWatches = bool(getattr(backend, "phoneWatches", None))
+        cooldownUntil = getattr(backend, "phoneCooldownUntil", 0.0)
+        inCooldown = isinstance(cooldownUntil, (int, float)) and time.monotonic() < cooldownUntil
+        if not hasWatches and not inCooldown:
+            return False
+        await cancelReplies(states)
+        for state in states.values():
+            state.batches.clear()
+        return True
 
     stopProfileSync = startRemoteProfileSync(
         db,
@@ -514,6 +639,31 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
                     log("开始后台接管微信消息。")
 
             now = time.monotonic()
+            if apiOutage and now >= replyResumeAt and epochGuard():
+                hasRetryableBatch = any(s.batches or s.pending is not None for s in states.values())
+                if not hasRetryableBatch:
+                    if probeTask is None:
+                        probeTask = asyncio.create_task(probeGatewayRecovery(client, config))
+                    if probeTask.done():
+                        taskRef = probeTask
+                        probeTask = None
+                        try:
+                            taskRef.result()
+                            apiOutage = False
+                            backend.replyResumeAt = 0.0
+                            log("回复模型接口恢复正常，继续接管未读消息。")
+                        except Exception as error:
+                            delay = apiBackoffSeconds(error) or 30
+                            replyResumeAt = time.monotonic() + delay
+                            backend.replyResumeAt = replyResumeAt
+                            log(f"回复模型接口仍未恢复（{formatApiError(error)}），{delay} 秒后再检测，期间保留所有未读红点。")
+                    else:
+                        backend.replyResumeAt = now + 5.0
+                else:
+                    # 优先重试已打开的那批消息，成功前暂不打开其他会话的新红点
+                    backend.replyResumeAt = now + 5.0
+
+            now = time.monotonic()
             if now >= nextPoll and epochGuard():
                 nextPoll = now + config["pollSeconds"]
                 fgBefore = readWechatStatus()[0] if not onlyWhenPcIdle else False
@@ -524,20 +674,15 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
                 except Exception as error:
                     errorName = type(error).__name__
                     if errorName != lastPollError:
-                        log(f"UIA 读取暂停（{errorName}）。")
+                        modeLabel = "视觉" if usesSyntheticInput else "UIA"
+                        log(f"{modeLabel}读取暂停（{errorName}）。")
                     lastPollError = errorName
                     matches = []
                 finally:
                     finishBackendCall(fgBefore)
 
-                await handleWatchedChats()
-
-                phoneReason = takePhoneActivity()
-                if phoneReason:
-                    await pauseTakeover(
-                        f"检测到手机微信操作（{phoneReason}），已暂停接管并清空待回复队列，{idleThreshold:g} 秒后恢复。"
-                    )
-                    continue
+                if await phoneBlocksReplies():
+                    matches = []
 
                 now = time.monotonic()
                 for message in matches:
@@ -546,17 +691,21 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
                     if not scanAllowed(message.conversation) or not allows(message.conversation, message.kind) or not message.text.strip():
                         continue
                     existingState = states.get(message.conversation)
-                    hasActiveBatch = bool(
-                        existingState
-                        and existingState.batches
-                        and existingState.batches[-1].sender == message.sender
-                        and now < existingState.batches[-1].deadline
+                    activeBatch = (
+                        existingState.batches[-1]
+                        if (existingState and existingState.batches and now < existingState.batches[-1].deadline)
+                        else None
+                    )
+                    sameActiveSender = bool(
+                        activeBatch is not None
+                        and message.sender
+                        and (message.sender == activeBatch.sender or message.sender in activeBatch.senders)
                     )
                     if (
                         message.kind == "group"
                         and message.conversation not in alwaysReplyGroups
                         and not isGroupMention(config, message.conversation, message.text)
-                        and not (message.images and hasActiveBatch)
+                        and not sameActiveSender
                     ):
                         log("已过滤群消息，缺少个人 @ 或包含 @所有人。")
                         continue
@@ -565,26 +714,35 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
                         continue
                     state.seen.add(message.key)
 
-                    msgMemory = message.memoryText if message.memoryText is not None else message.text
-                    if state.batches and state.batches[-1].sender == message.sender and now < state.batches[-1].deadline:
+                    formattedText = _formatWithSender(message.kind, message.senderName, message.text)
+                    rawMemory = message.memoryText if message.memoryText is not None else message.text
+                    formattedMemory = _formatWithSender(message.kind, message.senderName, rawMemory)
+                    if state.batches and now < state.batches[-1].deadline:
                         batch = state.batches[-1]
-                        batch.parts.append(message.text)
-                        batch.memoryParts.append(msgMemory)
+                        batch.parts.append(formattedText)
+                        batch.memoryParts.append(formattedMemory)
                         batch.images.extend(message.images)
+                        if message.sender:
+                            batch.senders.add(message.sender)
                         if message.senderName and not batch.senderName:
                             batch.senderName = message.senderName
+                        elif message.senderName and batch.senderName != message.senderName:
+                            batch.senderName = ""
                         batch.needsSummary = batch.needsSummary or message.needsSummary
                     else:
+                        senderSet = {message.sender} if message.sender else set()
                         state.batches.append(
                             Batch(
                                 message.sender,
                                 now + config["bufferSeconds"],
-                                [message.text],
+                                [formattedText],
                                 list(message.images),
                                 kind=message.kind,
                                 senderName=message.senderName,
-                                memoryParts=[msgMemory],
+                                memoryParts=[formattedMemory],
                                 needsSummary=message.needsSummary,
+                                senders=senderSet,
+                                createdAt=now,
                             )
                         )
                     log("已接收符合规则的消息，等待缓冲窗口结束。")
@@ -598,11 +756,29 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
                     state.pending = None
                     try:
                         reply = pending.task.result()
-                    except APIStatusError as error:
-                        log(f"DeepSeek 请求失败（HTTP {error.status_code}）。")
-                        reply = None
+                        if apiOutage and reply:
+                            apiOutage = False
+                            backend.replyResumeAt = 0.0
                     except Exception as error:
-                        log(f"DeepSeek 请求失败（{type(error).__name__}）。")
+                        log(f"回复模型请求失败（{formatApiError(error)}）。")
+                        delay = apiBackoffSeconds(error)
+                        if delay:
+                            apiOutage = True
+                            # 继续轮询手机活动，同时冻结打开新未读，直至接口确认恢复
+                            replyResumeAt = max(replyResumeAt, time.monotonic() + delay)
+                            backend.replyResumeAt = replyResumeAt
+                            failedBatch = pending.batch
+                            if (
+                                failedBatch is not None
+                                and failedBatch.retries < 2
+                                and (time.monotonic() - (failedBatch.createdAt or time.monotonic())) <= MaxRetryAgeSeconds
+                            ):
+                                failedBatch.retries += 1
+                                failedBatch.deadline = replyResumeAt
+                                state.batches.appendleft(failedBatch)
+                                log(f"暂停打开新未读 {delay} 秒，将在恢复后优先重试该条已打开消息（第 {failedBatch.retries} 次）。")
+                            else:
+                                log(f"暂停打开新未读 {delay} 秒，接口恢复前不再消耗其他会话红点。")
                         reply = None
                     if reply and epochGuard():
                         fgBefore = readWechatStatus()[0] if not onlyWhenPcIdle else False
@@ -610,22 +786,15 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
                         try:
                             sent = backend.send(name, reply, epochGuard)
                         except Exception as error:
-                            log(f"UIA 发送失败（{type(error).__name__}）。")
+                            modeLabel = "视觉" if usesSyntheticInput else "UIA"
+                            log(f"{modeLabel}发送失败（{type(error).__name__}）。")
                             sent = False
                         finally:
                             finishBackendCall(fgBefore)
-                        watchedConvs = await handleWatchedChats()
-                        phoneReason = takePhoneActivity()
-                        if phoneReason:
+                        if await phoneBlocksReplies():
                             await _cancelTask(pending.summaryTask)
-                            await pauseTakeover(
-                                f"检测到手机微信操作（{phoneReason}），已暂停接管并清空待回复队列，{idleThreshold:g} 秒后恢复。"
-                            )
                             phonePaused = True
                             break
-                        if name in watchedConvs:
-                            await _cancelTask(pending.summaryTask)
-                            continue
                         if sent:
                             recordBotReply = getattr(backend, "recordBotReply", None)
                             if recordBotReply:
@@ -664,7 +833,8 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
                     else:
                         await _cancelTask(pending.summaryTask)
 
-                if state.pending is None and state.batches and now >= state.batches[0].deadline and epochGuard():
+                if (state.pending is None and state.batches and now >= replyResumeAt
+                        and now >= state.batches[0].deadline and epochGuard()):
                     batch = state.batches.popleft()
                     promptText = "\n".join(part for part in batch.parts if part)
                     userPrompt = _formatWithSender(batch.kind, batch.senderName, promptText)
@@ -677,8 +847,10 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
                     else:
                         currentUser = {"role": "user", "content": userPrompt}
                         log(f"缓冲完成，已合并 {len(batch.parts)} 条消息。")
-                    convHistory = getHistory(name)
-                    contents = [systemMessageFor(name), *convHistory, currentUser]
+                    histItems = list(getHistory(name))
+                    while histItems and histItems[0].get("role") != "user":
+                        histItems.pop(0)
+                    contents = [systemMessageFor(name), *histItems, currentUser]
                     replyTask = asyncio.create_task(requestReply(client, config, contents, epochGuard))
                     summaryEnabled = bool(config.get("enableVisualSummary", False))
                     summaryTask = (
@@ -692,6 +864,7 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
                         summaryTask=summaryTask,
                         kind=batch.kind,
                         senderName=batch.senderName,
+                        batch=batch,
                     )
 
             if phonePaused:
@@ -700,6 +873,7 @@ async def runLoop(config, backend, lastInput, client, pcWechatStatus=lambda: (Fa
     finally:
         if stopProfileSync is not None:
             stopProfileSync.set()
+        await _cancelTask(probeTask)
         await cancelReplies(states)
 
 
@@ -710,10 +884,7 @@ def run(config, backend, lastInput, pcWechatStatus=lambda: (False, False, (0, 0)
 
     async def serve():
         async with AsyncOpenAI(
-            api_key=apiKey,
-            base_url=config.get("deepseekBaseUrl", "https://api.deepseek.com"),
-            timeout=config["requestTimeout"],
-            max_retries=0,
+            api_key=apiKey, base_url=getBaseUrl(config), timeout=config["requestTimeout"], max_retries=0,
         ) as client:
             await runLoop(config, backend, lastInput, client, pcWechatStatus, db=db)
 

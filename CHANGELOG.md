@@ -1,5 +1,37 @@
 # 变更日志（Changelog）
 
+## 2026-12-13
+
+### 全盘稳定性与隐藏 Bug 修复（Windows Server 视觉模式 + UIA 双栈加固）
+
+- **本地 OCR 归并与防误拉黑**（[local_ocr.py](local_ocr.py)、[visual_adapter.py](visual_adapter.py)、[core.py](core.py)）：
+  - 修复本地 OCR 路径跳过 `_matchKnownName` 及 `or groupHint` 短路导致形近字偏差或窄侧边栏长群名截断被误写入 `_excludedGroups` 永久拉黑的问题；
+  - 兼容 RapidOCR 输出的全角冒号、无空格与残缺括号预览（如 `[3条 群友甲：...`），以及 `[微信红包]`、`[群公告]` 等前缀包裹下的 `[N条]` 未读数解析，杜绝 `privateChats: []` 时非白名单群被误判为 `friend` 点开消红点或漏计未读误报手机在线；
+  - 修复 `LocalOCR.header` 按纵坐标优先定位顶行标题、支持多文字框链式拼接与短私聊名识别，并排除 `[有人@我]` 红字左缘与未读角标同行重检；
+  - 将本地 RapidOCR 移至远程视觉接口退避（`_visionResumeAt`）之前，避免远程接口异常连带锁死纯本地识字与发送找行，同时缓存已读普通行标题墨迹且不误入 `_rowFailBackoff`。
+- **接口熔断防吞红点、追发消息与需 `@` 群跟进合并**（[core.py](core.py)、[visual_adapter.py](visual_adapter.py)、[uia_adapter.py](uia_adapter.py)）：
+  - 主对话接口发生 567/429/5xx 熔断时，优先保留并在恢复后重试当前已打开消息（限时内），接口探测恢复前冻结打开新未读会话，杜绝连续吞红点；为主模型 `requestReply` 补充思考模式 `max_tokens` 兜底；
+  - 放行需 `@` 群聊活跃缓冲窗口内同一发送者紧跟的补充文本消息，并合并同窗口连续发言，修复发送期间暂存（`stash`）新消息因上一轮自身回复在底部而自锁的问题。
+- **服务号排除、视觉发送防草稿残留与手机监测修正**（[visual_adapter.py](visual_adapter.py)、[wechat.py](wechat.py)、[uia_adapter.py](uia_adapter.py)）：
+  - `privateChats: []` 时自动识别并排除底部为自定义菜单栏（无聊天输入框）的服务号/公众号；
+  - 手机在线监测到期复核时，对非白名单会话或仅靠列表未读数消退触发的监测直接恢复而不点开聊天窗口，避免消掉新到达的手机未读提醒；
+  - 提高输入框粘贴检测灵敏度并在未确认粘贴时强制清空草稿（`Ctrl+A` + `Backspace`）；修复历史己方表情包/图片气泡移位时因 `ackText` 为空无法触发 `4x4` 特征比对而误报 120 秒手机在线的问题；支持超长消息滚出顶部无头像时的左右停靠兜底判定，并在非空闲独占模式下自动复位外部鼠标坐标；
+  - UIA 模式补齐微信 4.x `ChatBubbleReferItemView`（引用回复）、`ChatVoiceItemView`（语音转文字）、`ChatBubbleItemView`（链接卡片）消息提取及启动 `WM_GETOBJECT` 热唤醒。
+- **服务器运维脚本、档案同步与离线回归单测**（[disconnect_console.ps1](disconnect_console.ps1)、[memory_db.py](memory_db.py)、[test_phone_watch.py](test_phone_watch.py)）：
+  - `disconnect_console.ps1` 增加自动管理员（UAC）提权与 `tscon` 失败退出码拦截提示，避免无权限静默闪退导致关远程锁屏；
+  - `contacts.db` 记录本地 `profiles.json` 导入摘要，防止后台热同步删除/清空档案后重启进程被旧本地文件复活；
+  - 新增 `test_phone_watch.py` 离线回归测试集，覆盖手机避让互斥、本地 OCR 分类归并、网关退避恢复与 UIA/视觉边界场景。
+
+## 2026-12-12
+
+### 视觉模式本地 RapidOCR 识字与全局手机避让加固
+
+- 增加纯 CPU 轻量依赖 `rapidocr-onnxruntime`（[local_ocr.py](local_ocr.py)、[requirements.txt](requirements.txt)），优先在本地离线识别会话列表与聊天标题栏；角标存疑、文字置信度低或本地引擎不可用时自动回退远程视觉接口。
+- 群聊复核要求标题原文与会话名一致且带可见括号人数；发送前再次比对标题与会话类型，冲突时立即中止粘贴发送。
+- 配置排除的群聊按标题与头像指纹在运行期间长期缓存（不设超时），预览更新时间与暂停后恢复接管不会触发重复识图；允许接管但暂未 `@我` 或达到回复上限的群不进入永久排除列表。
+- 手机活动监测升级为**全局暂停所有自动回复**：每次开始接管时将对方未读之前的历史己方气泡设为比较基线；UIA 预览变化需核实己方方向，视觉模式红点消失需连续两帧确认同一标题已读，大幅降低误报。
+- 接口遇到短暂网络故障或空内容时自动重试一次；识图接口遇到 HTTP 401/403/429/567 时退避 60 秒；新增 `python test_wechat.py gateway` 使用合成色块与固定文本离线自检「文字回复 / 视觉识图 / 带图回复」三条链路。
+
 ## 2026-12-10
 
 本次更新针对空闲接管稳定性、多轮视觉记忆质量、数据库一致性、群聊发送者区分、会话列表扫描能力、单会话手机在线监测以及群聊 `@所有人` 严格过滤进行了核心优化。
@@ -65,6 +97,11 @@
   - **左上角名字墨迹指纹 + 0-API 快滤**（[visual_adapter.py](visual_adapter.py)）：新增 `_titleFingerprint()` 仅提取会话行左上角会话名称文字墨迹（自动排除红点角标、底部预览、右侧时间与选中底色，抗上下换位与宽红点 `99+` 溢出）；`titleIdentityCache` 命中后，对非白名单群、系统会话、免 `@` 群无红字 `[有人@我]`、及 2 分钟手机监测中的会话直接 **0 次 API 跳过**。
   - **0-API 发送找行 & 抗位移己方气泡缓存**（[visual_adapter.py](visual_adapter.py)）：`_findConversationInCurrentPage()` 优先通过 `titleIdentityCache` 0-API 定位目标会话并跳过已知他人行；`_extractLatestSelfBubble()` 新增 4x4 视觉特征与尺寸比对，气泡上移后仍 0-API 命中；同窗口尺寸锁稳左侧栏几何参数防止 1~2px 抖动击穿缓存；`findUnreadRows()` 将 `[有人@我]` 红字区严格限定在下半行预览区防止宽红点误触发。
   - **上下文与默认配置瘦身**（[config.example.json](config.example.json)、[main.py](main.py)、[core.py](core.py)）：`contextLimit` 默认调整为 `20`；新增 `enableVisualSummary` 开关（默认 `false`，直接存干净预览不二次发图）；`sessionScrollPages` 默认调整为 `0`（`sessionScrollInterval` 默认 `30` 秒）。
+
+### 9. 支持自定义 OpenAI 兼容网关、双模型分工（`visionModel`）与模型查询工具
+- **改动**：
+  - [main.py](main.py)、[core.py](core.py)、[visual_adapter.py](visual_adapter.py)、[test_wechat.py](test_wechat.py)、[config.example.json](config.example.json)：统一读取 `deepseekBaseUrl`；新增 `disableThinking`、`visionModel` 与 `visionDisableThinking`，并将未关闭思考时的 `max_tokens` 兜底上限提高至 `8192`，防止思考字符挤掉 JSON 正文；视觉接口遇到不兼容 `extra_body` 返回 HTTP 400 时自动去参重试并支持回退主模型。
+  - [test_wechat.py](test_wechat.py)：新增 `python test_wechat.py models` 列出网关可用模型，并在 `api` 测试中打印模型、地址与 Token 用量。
 
 ### 涉及文件
 - [wechat.py](wechat.py)

@@ -4,14 +4,15 @@
 
 ## 核心特性
 
-- **UIA / 纯视觉双模式**：优先通过 Windows UI Automation 静默读写微信 4.x；在 Windows Server 等无法暴露微信控件树的环境下，自动回退为免 UIA 纯视觉模式（红点像素检测 + 多模态识别 + 剪贴板粘贴发送）。
-- **多模态看图回复**：支持自动裁剪对方发送的图片与动画表情包，发送给支持视觉的模型理解并自然回复。
+- **UIA / 纯视觉双模式**：优先通过 Windows UI Automation 静默读写微信 4.x（支持 `WM_GETOBJECT` 热唤醒）；在 Windows Server 等无法暴露微信控件树的环境下，自动回退为免 UIA 纯视觉模式（红点像素检测 + 本地 RapidOCR 识字 + 多模态回复 + 剪贴板粘贴发送）。
+- **多模态看图回复与双模型分工**：支持自动裁剪对方发送的图片与动画表情包交由多模态模型理解并自然回复；可选配置独立轻量 `visionModel` 负责界面视觉核验。
 - **按人定制档案 + 持久记忆**：使用本机 SQLite（`contacts.db`）持久化会话历史，并内置本地网页管理界面（`manage_db.py`），可为不同好友/群聊配置关系、专属语气与禁忌。
-- **防误回与防打扰机制**：
+- **防误回、防吞红点与手机避让机制**：
   - 通过窗口截图分析左右头像与己方气泡，结合群聊头像聚类区分不同发送者，避免回复自己或机器人发出的消息，也不会混并不同群成员的发言。
-  - 支持单会话手机在线监测（对照上一句助手回复，默认 120 秒监测窗口，仅暂停当前会话不误杀其他队列）及电脑端微信操作自动避让。
-  - 支持连续消息缓冲合并、会话列表向下滚动巡检、随机发送延迟、黑白名单与严格的群聊个人 `@我` / `@所有人` 过滤。
-- **极简依赖**：仅依赖 `openai` 与 `uiautomation`，无额外 OCR/CV 大型依赖。
+  - 支持手机在线全局避让（结合上一句助手回复 `s` 对照与未读角标消退检测，监测窗口默认 120 秒，期间全局暂停所有自动回复，到期复核不误点非白名单会话）及电脑端微信操作自动避让。
+  - 支持接口异常/限流熔断保护：主模型接口故障期间冻结打开新未读会话以保留全部未读红点，恢复探测通过后优先重试已打开的消息。
+  - 支持连续消息缓冲合并（含需 `@` 群活跃窗口内同人追发合并）、会话列表向下滚动巡检、服务号菜单栏自动排除、黑白名单与严格的群聊个人 `@我` / `@所有人` 过滤。
+- **轻量纯 CPU 依赖**：仅依赖 `openai`、`uiautomation` 与纯 CPU 版 `rapidocr-onnxruntime`，无需 GPU 或 PyTorch 等重型框架。
 
 ## 环境要求
 
@@ -73,7 +74,10 @@ cd AutoWeChatAssistant
 | --- | --- | --- |
 | `deepseekApiKey` | API Key，留空时自动读取环境变量 `DEEPSEEK_API_KEY` | `""` |
 | `deepseekBaseUrl` | OpenAI 兼容接口地址 | `"https://api.deepseek.com"` |
-| `deepseekModel` | 模型名称（需支持多模态以启用看图与纯视觉模式） | `"deepseek-flash"` |
+| `deepseekModel` | 主回复模型名称（支持多模态以启用看图与纯视觉模式） | `"deepseek-flash"` |
+| `disableThinking` | 是否关闭深度思考（`"auto"` / `true` / `false`） | `"auto"` |
+| `visionModel` | 可选：单独指定界面视觉识图与核验模型（留空复用 `deepseekModel`） | `""` |
+| `visionDisableThinking` | `visionModel` 的深度思考开关（`"auto"` / `true` / `false`） | `"auto"` |
 | `nickname` | 群聊中 `@你` 的默认昵称（不带 `@`） | `""` |
 | `groupNicknames` | 按群聊显示名映射的专属群昵称，优先级高于 `nickname` | `{}` |
 | `privateChats` | 允许接管的好友显示名列表；留空表示不限好友范围 | `[]` |
@@ -84,11 +88,13 @@ cd AutoWeChatAssistant
 | `onlyWhenPcIdle` | `false` 表示仅操作微信时暂停；`true` 表示需整机键鼠空闲才接管 | `false` |
 | `replyExistingUnread` | 接管开始时是否一并处理已有未读消息 | `true` |
 | `enableVision` | UIA 模式下是否自动识别图片与表情包 | `true` |
-| `idleSeconds` / `bufferSeconds` | 本人操作微信后的冷却秒数 / 连续消息合并缓冲秒数 | `20` / `5` |
-| `phoneWatchSeconds` | 单会话检测到手机端人工发言后的暂停监测时长（秒，范围内有新发言自动续期） | `120` |
-| `sessionScrollPages` / `sessionScrollInterval` | 会话列表向下滚动巡检最大页数（`0` 关闭）与巡检间隔秒数 | `2` / `8` |
-| `contextLimit` / `maxRepliesPerIdle` | 单会话上下文条数上限 / 单次空闲周期回复上限 | `200` / `1000` |
+| `enableVisualSummary` | 是否并发二次识图提炼详细视觉记忆摘要（默认关闭以省流） | `false` |
+| `idleSeconds` / `bufferSeconds` | 本人操作电脑微信后的冷却秒数 / 连续消息合并缓冲秒数 | `20` / `5` |
+| `phoneWatchSeconds` | 检测到手机端活动后的全局暂停与在线监测时长（秒，有新活动自动续期） | `120` |
+| `sessionScrollPages` / `sessionScrollInterval` | 会话列表向下滚动巡检最大页数（`0` 关闭）与巡检间隔秒数 | `0` / `30` |
+| `contextLimit` / `maxRepliesPerIdle` | 单会话上下文条数上限 / 单次空闲周期回复上限 | `20` / `1000` |
 | `minSendDelay` / `maxSendDelay` | 生成回复后随机等待秒数区间（1.5 ~ 3） | `1.5` / `3` |
+| `pollSeconds` / `requestTimeout` | 轮询间隔秒数 / 模型接口请求超时秒数 | `0.2` / `45` |
 | `profileSyncSeconds` | 可选私有 Git 仓库定时同步 `profiles.json` 的间隔秒数，`0` 为关闭 | `0` |
 | `systemPrompt` | 助手人设与回复规则（支持字符串数组，自动按行拼接） | 见模板 |
 
@@ -119,8 +125,13 @@ python manage_db.py history "示例好友" -n 20
 # 检查微信窗口、版本与 UIA 控件树状态（不读取聊天内容）
 python main.py --probe
 
-# 单独验证 API 配置
+# 查询网关可用模型列表 / 验证 API 配置 / 无微信三路网关自检（文字 + 视觉识图 + 带图回复）
+python test_wechat.py models
 python test_wechat.py api
+python test_wechat.py gateway
+
+# 运行离线回归单元测试（不连接微信或真实模型接口）
+python -m unittest test_phone_watch.py
 
 # 诊断免 UIA 视觉模式的窗口布局、红点与消息头像识别
 python test_wechat.py visual
@@ -151,11 +162,13 @@ AutoWeChat/
 ├── main.py                 # 入口、配置校验与 UIA/视觉模式自动选择
 ├── core.py                 # 主事件循环、空闲/避让状态机、消息缓冲与模型调用
 ├── uia_adapter.py          # 微信 4.x UIA 控件树读写适配器
-├── visual_adapter.py       # 免 UIA 纯视觉像素检测与多模态读写适配器
+├── visual_adapter.py       # 免 UIA 纯视觉像素检测、本地 OCR 与多模态读写适配器
+├── local_ocr.py            # 基于 RapidOCR 的会话列表与标题栏本地离线文字识别
 ├── wechat.py               # Win32 窗口控制、截图、气泡方向判定与键鼠模拟
 ├── memory_db.py            # SQLite 记忆与联系人画像存储（含可选私有库同步）
 ├── manage_db.py            # 本地人物档案 Web 管理界面与 CLI
-├── test_wechat.py          # 分步测试与诊断脚本
+├── test_wechat.py          # 分步测试与网关/界面诊断脚本
+├── test_phone_watch.py     # 离线状态机、手机避让与本地 OCR 回归单元测试
 ├── dump_uia.py             # UIA 控件树导出工具
 ├── wake_uia.py             # UIA 无障碍树唤醒工具
 ├── config.example.json     # 配置文件模板

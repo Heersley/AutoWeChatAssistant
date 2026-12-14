@@ -8,12 +8,13 @@ from pathlib import Path
 configPath = Path(__file__).with_name("config.json")
 
 
-def readConfig():
-    if not configPath.exists():
+def readConfig(path=None):
+    targetPath = Path(path) if path else configPath
+    if not targetPath.exists():
         raise FileNotFoundError(
             "未找到 config.json。请先复制 config.example.json 为 config.json，并填写 API Key 与会话配置。"
         )
-    with configPath.open(encoding="utf-8-sig") as file:
+    with targetPath.open(encoding="utf-8-sig") as file:
         config = json.load(file)
     if not isinstance(config, dict):
         raise ValueError("config.json 需要一个 JSON 对象。")
@@ -32,7 +33,19 @@ def readConfig():
     baseUrl = config.get("deepseekBaseUrl", "https://api.deepseek.com")
     if not isinstance(baseUrl, str) or not baseUrl.strip():
         raise ValueError("deepseekBaseUrl 必须是非空字符串。")
-    config["deepseekBaseUrl"] = baseUrl.strip()
+    config["deepseekBaseUrl"] = baseUrl.strip().rstrip("/")
+    disableThinking = config.get("disableThinking", "auto")
+    if disableThinking != "auto" and not isinstance(disableThinking, bool):
+        raise ValueError('disableThinking 必须是 true、false 或 "auto"。')
+    config["disableThinking"] = disableThinking
+    visionModel = config.get("visionModel", "")
+    if not isinstance(visionModel, str):
+        raise ValueError("visionModel 必须是字符串。")
+    config["visionModel"] = visionModel.strip()
+    visionDisableThinking = config.get("visionDisableThinking", disableThinking)
+    if visionDisableThinking != "auto" and not isinstance(visionDisableThinking, bool):
+        raise ValueError('visionDisableThinking 必须是 true、false 或 "auto"。')
+    config["visionDisableThinking"] = visionDisableThinking
 
     for name in ("privateChats", "groupChats", "whitelist", "blacklist"):
         entries = config.get(name)
@@ -114,6 +127,7 @@ def detectBackendMode(forceVisual=False):
         ensureWindowSize,
         findWechatMainHandle,
         mainWindow,
+        pokeWechatUia,
         screenReaderOn,
         treeExposed,
     )
@@ -122,6 +136,9 @@ def detectBackendMode(forceVisual=False):
         if not screenReaderOn():
             enableScreenReader()
         found = mainWindow(restore=True)
+        if found is None:
+            pokeWechatUia()
+            found = mainWindow(restore=True)
         if found is not None and treeExposed(found[1], seconds=1.5):
             return "uia"
 
@@ -133,7 +150,7 @@ def detectBackendMode(forceVisual=False):
     if forceVisual:
         print("已按参数启用【免 UIA 视觉模式】。")
     else:
-        print("当前环境未暴露微信 UIA 控件树，自动切换为【免 UIA 视觉模式】（红点检测 + DeepSeek 多模态读写）。")
+        print("当前环境未暴露微信 UIA 控件树，自动切换为【免 UIA 视觉模式】（红点检测 + 本地 OCR + 多模态回复）。")
     return "visual"
 
 

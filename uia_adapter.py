@@ -22,7 +22,6 @@ import hashlib
 import itertools
 import re
 import time
-from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -68,6 +67,9 @@ TitleBase = "content_view.top_content_view.title_h_view.left_v_view.left_content
 NameLabelId = TitleBase + "current_chat_name_label"
 CountLabelId = TitleBase + "current_chat_count_label"
 TextItemClass = "mmui::ChatTextItemView"
+ReferItemClass = "mmui::ChatBubbleReferItemView"
+VoiceItemClass = "mmui::ChatVoiceItemView"
+CardItemClass = "mmui::ChatBubbleItemView"
 ImageItemClass = "mmui::ChatImageItemView"
 StickerItemClasses = {"mmui::ChatEmotionItemView", "mmui::ChatEmojiItemView", "mmui::ChatStickerItemView"}
 SeparatorClass = "mmui::ChatItemView"
@@ -79,13 +81,31 @@ def visualLabel(item):
     """识别图片或表情包消息项，返回给模型的轻量中文占位描述；非图片/表情包返回 None。"""
     cls = item.ClassName or ""
     text = (item.Name or "").strip()
-    if cls == ImageItemClass:
+    if cls == ImageItemClass or (cls == ReferItemClass and text in ("图片", "[图片]")):
         return "[对方发了一张图片]"
     if cls in StickerItemClasses or text in ("动画表情", "[动画表情]"):
         return "[对方发了一个表情包]"
     return None
 
-unreadPrefixPattern = re.compile(r"^(?:(?:\[有人@我\]|\[草稿\])\s*)*\[(\d+)\+?条\]\s*")
+
+def extractUiaTextMessage(item):
+    """提取微信 4.x 文字、引用回复、语音转写与链接卡片消息正文；非文字类返回 ''。"""
+    cls = item.ClassName or ""
+    text = (item.Name or "").strip()
+    if not text:
+        return ""
+    if cls == TextItemClass:
+        return text
+    if cls == ReferItemClass and text not in ("动画表情", "[动画表情]", "图片", "[图片]"):
+        return text
+    if cls == VoiceItemClass:
+        return text if text.startswith("[语音") else f"[语音消息] {text}"
+    if cls == CardItemClass and text not in ("动画表情", "[动画表情]", "图片", "[图片]"):
+        return text
+    return ""
+
+unreadPrefixPattern = re.compile(r"^(?:(?:\[[^\]\n]{1,16}\])\s*)*\[(\d+)\+?(?:条|条未读)\]\s*")
+unreadTokenRemovePattern = re.compile(r"\[(\d+)\+?(?:条|条未读)\]\s*")
 previewSenderPattern = re.compile(r"^[^\n:]{1,32}:\s", re.M)
 hmPattern = re.compile(r"^(\d{1,2}):(\d{2})$")
 yesterdayHmPattern = re.compile(r"^昨天\s+(\d{1,2}):(\d{2})$")
@@ -144,6 +164,7 @@ class Session:
     mention: bool
     control: object
     lastTime: str | None = None
+    muted: bool = False
 
 
 def previewBody(preview):
@@ -164,19 +185,23 @@ def parseSession(control):
     name = automationId[len(SessionPrefix):]
     text = control.Name or ""
     rawLines = [line.strip() for line in text.split("\n")[1:]]
+    muted = "消息免打扰" in rawLines
     contentLines = [line for line in rawLines if line and line not in fixedLines]
 
     unread = 0
     mention = False
     cleanedLines = []
     for index, line in enumerate(contentLines):
-        if "[有人@我]" in line:
+        if "[有人@我]" in line or "[有人＠我]" in line:
             mention = True
-        if index < 2:
+        if index < 3:
+            if line in ("未读", "[未读]"):
+                unread = max(unread, 1)
+                continue
             match = unreadPrefixPattern.match(line)
             if match and unread == 0:
                 unread = int(match.group(1))
-                rest = line[match.end():].strip()
+                rest = unreadTokenRemovePattern.sub("", line, count=1).strip()
                 if rest:
                     cleanedLines.append(rest)
                 continue
@@ -191,7 +216,7 @@ def parseSession(control):
     if mention and unread == 0:
         unread = 1
     preview = "\n".join(cleanedLines)
-    return Session(name, unread, preview, mention, control, lastTime)
+    return Session(name, unread, preview, mention, control, lastTime, muted=muted)
 
 
 class ChatPage:
@@ -228,6 +253,9 @@ class ChatPage:
             return True
         title = self.title() or ""
         return bool(groupCountSuffixPattern.search(title))
+
+    def hasChatInput(self):
+        return findControl(self.control, 0.2, AutomationId="chat_input_field") is not None
 
     def _messageListAndEntries(self, seconds=2.0):
         """返回 (messageList控件, [(item控件, 解析后的时间), ...])，保留时间分隔线用于过滤旧消息。"""
@@ -311,15 +339,16 @@ class WeChatAdapter:
         self._scrollBaselineDone = False
         self._nextScrollScan = 0.0
         self.stash = []
+        self._stashedAfterBotSend = set()
         self.skipped = {}
         self.botOpened = {}
-        self.botSent = defaultdict(lambda: deque(maxlen=20))
+        self.phoneObservations = {}
         self.botSentAt = {}
         self.lastBotReply = {}
         self.acknowledgedSelf = {}
+        self._sampledChats = set()
         self.phoneWatches = {}
-        self._watchedNotify = []
-        self._phoneReason = None
+        self.replyResumeAt = 0.0
         self.warnedMainPage = False
         self.warnedCapture = False
         self._mainHandle = None
@@ -332,22 +361,15 @@ class WeChatAdapter:
             cleaned = (text or "").strip()
             if conv and cleaned and conv not in self.lastBotReply:
                 self.lastBotReply[conv] = cleaned
-                self.botSent[conv].append(cleaned)
 
     def recordBotReply(self, conversation, reply):
-        """助手成功发出一句回复后，更新该会话的 s 并解除过期/监测状态。"""
+        """助手成功发出一句回复后，更新该会话的 s 并更新已确认的己方消息状态。"""
         cleaned = (reply or "").strip()
         if not conversation or not cleaned:
             return
         self.lastBotReply[conversation] = cleaned
-        if cleaned not in self.botSent[conversation]:
-            self.botSent[conversation].append(cleaned)
+        self._sampledChats.add(conversation)
         self.acknowledgedSelf.pop(conversation, None)
-        self.phoneWatches.pop(conversation, None)
-
-    def consumeWatchedChats(self):
-        items, self._watchedNotify = self._watchedNotify, []
-        return items
 
     def _syncEpoch(self, epochGuard):
         if self.epochGuard is not epochGuard:
@@ -357,46 +379,27 @@ class WeChatAdapter:
             self._scrollBaselineDone = False
             self._nextScrollScan = 0.0
             self.stash.clear()
+            self._stashedAfterBotSend.clear()
             self.skipped.clear()
             self.botOpened.clear()
-            self._phoneReason = None
-
-    def _markPhoneActivity(self, reason):
-        if self._phoneReason is None:
-            self._phoneReason = reason
-
-    def consumePhoneActivity(self):
-        reason, self._phoneReason = self._phoneReason, None
-        return reason
-
-    def _isBotMessage(self, conversation, text):
-        cleaned = (text or "").strip()
-        if not cleaned:
-            return False
-        return cleaned in self.botSent.get(conversation, ())
+            self.phoneObservations.clear()
+            self._sampledChats.clear()
+            self.acknowledgedSelf.clear()
 
     def _matchesBotPreview(self, conversation, preview):
         body = previewBody(preview)
-        if not body:
+        sent = self.lastBotReply.get(conversation, "")
+        if not body or not sent:
             return False
-        firstLine = body.splitlines()[0].strip()
-        if not firstLine:
-            return False
-        hasEllipsis = firstLine.endswith(("…", "..."))
-        firstClean = firstLine.rstrip("….").strip()
-        for sent in self.botSent.get(conversation, ()):
-            sentFirst = sent.splitlines()[0].strip()
-            if not sentFirst:
-                continue
-            if firstLine == sentFirst:
-                return True
-            if hasEllipsis and len(firstClean) >= 4 and sentFirst.startswith(firstClean):
-                return True
-            if len(firstClean) >= 10 and sentFirst.startswith(firstClean):
-                return True
-            if len(sentFirst) >= 12 and firstLine.startswith(sentFirst[:12]):
-                return True
-        return False
+        first = body.splitlines()[0].strip()
+        expectedFirst = sent.splitlines()[0].strip()
+        expectedFlat = re.sub(r"\s+", " ", sent).strip()
+        if sameMessageText(first, expectedFirst) or sameMessageText(first, expectedFlat):
+            return True
+        prefix = first.rstrip("….").strip()
+        if first.endswith(("…", "...")) and len(prefix) >= 4:
+            return expectedFirst.startswith(prefix) or expectedFlat.startswith(prefix)
+        return len(prefix) >= 12 and (expectedFirst.startswith(prefix) or expectedFlat.startswith(prefix))
 
     # ---------- 查找 ----------
 
@@ -595,9 +598,10 @@ class WeChatAdapter:
         return "friend"
 
     def _describeSelfItem(self, page, item):
+        extracted = extractUiaTextMessage(item)
+        if extracted:
+            return extracted, ""
         text = (item.Name or "").strip()
-        if item.ClassName == TextItemClass and text:
-            return text, ""
         label = text or visualLabel(item) or item.ClassName or "[非文字消息]"
         cropHash = ""
         lastCapture = getattr(page, "lastCapture", None)
@@ -633,8 +637,6 @@ class WeChatAdapter:
         s = self.lastBotReply.get(conversation, "")
         if s and sameMessageText(selfText, s):
             return True
-        if self._isBotMessage(conversation, selfText):
-            return True
         ack = self.acknowledgedSelf.get(conversation)
         if ack is not None:
             ackText, ackTs, ackHash = ack
@@ -642,18 +644,14 @@ class WeChatAdapter:
             tsOk = (selfTs == ackTs) or (selfTs is None) or (ackTs is None)
             if sameMessageText(selfText, ackText) and hashOk and tsOk:
                 return True
-        if not s and selfTs is not None:
-            oldCutoff = datetime.now() - timedelta(seconds=self.phoneWatchSeconds + 180)
-            if isOlderThan(selfTs, oldCutoff):
-                self.acknowledgedSelf[conversation] = (selfText, selfTs, selfHash)
-                return True
         return False
 
     def _selfUpdatedSinceWatch(self, watch, curText, curTs, curHash):
         if not curText:
             return False
         if not watch.watchedSelf:
-            return not self._isExpectedSelf(watch.conversation, curText, curTs, curHash)
+            # 仅通过未读清零开始的监测没有己方快照，不能把历史气泡当作再次发言。
+            return False
         if not sameMessageText(curText, watch.watchedSelf):
             return True
         if curHash and watch.watchedSelfHash and curHash != watch.watchedSelfHash:
@@ -663,6 +661,7 @@ class WeChatAdapter:
         return False
 
     def _startOrRestartWatch(self, conversation, selfText, selfTs, selfHash, otherSnap, reason, restarted=False):
+        self._sampledChats.add(conversation)
         self.phoneWatches[conversation] = PhoneWatch(
             conversation=conversation,
             watchedSelf=selfText or "",
@@ -671,17 +670,17 @@ class WeChatAdapter:
             watchedSelfTs=selfTs,
             otherSnapshot=otherSnap,
         )
-        self._watchedNotify.append((conversation, reason))
         if restarted:
             log(f"「{conversation}」监测期间检测到你从手机发出了新消息，重新开启 {self.phoneWatchSeconds:g} 秒监测。")
         else:
-            log(f"检测到手机在线（{reason}），暂停「{conversation}」自动回复并开启 {self.phoneWatchSeconds:g} 秒监测。")
+            log(f"检测到手机在线（{reason}），暂停全部会话的自动回复并开启 {self.phoneWatchSeconds:g} 秒监测。")
 
     def _detectSessionPhoneActivity(self, session, now):
-        """从会话列表变化判断是否在手机上查看或回复了该会话，改为单会话 2 分钟监测。"""
+        """根据连续两次会话列表观测判断手机活动，并更新该会话的监测期限。"""
         if session.name in systemChats:
             return False
-        previous = self.baseline.get(session.name)
+        previous = self.phoneObservations.get(session.name)
+        self.phoneObservations[session.name] = (session.unread, session.preview)
         if previous is None:
             return False
         baseUnread, basePreview = previous
@@ -691,35 +690,19 @@ class WeChatAdapter:
         watch = self.phoneWatches.get(session.name)
         bodyChanged = previewBody(session.preview) != previewBody(basePreview)
 
-        # 正在 2 分钟监测中的会话：若预览变为新的非机器人、非他人发言，直接静默重启 2 分钟计时（不点开以免抢未读）
-        if watch is not None:
-            if (
-                bodyChanged
-                and session.unread == 0
-                and not self._matchesBotPreview(session.name, session.preview)
-                and now - self.botSentAt.get(session.name, 0.0) >= 3.0
-                and not extractPreviewSender(session.preview)
-            ):
-                newPreviewText = previewBody(session.preview)
-                if newPreviewText and not sameMessageText(newPreviewText, watch.watchedSelf):
-                    self._startOrRestartWatch(
-                        session.name,
-                        newPreviewText,
-                        None,
-                        "",
-                        watch.otherSnapshot,
-                        f"「{session.name}」你在手机上发出了新消息",
-                        restarted=True,
-                    )
-                self.baseline[session.name] = (0, session.preview)
-            return False
-
         # 1) 未读从 >0 降到 0，但不是本程序刚刚打开的 -> 手机上已查看或回复
         if baseUnread > 0 and session.unread == 0:
+            if not session.preview.strip() and basePreview.strip():
+                # Qt 列表项刷新瞬间的残缺空帧，保留上一帧观测值防止误触发暂停
+                self.phoneObservations[session.name] = previous
+                return False
             openedAt = self.botOpened.pop(session.name, None)
             if openedAt is not None and now - openedAt < 8.0:
                 return False
             self.baseline[session.name] = (0, session.preview)
+            if watch is not None:
+                watch.deadline = now + self.phoneWatchSeconds
+                return False
             self._startOrRestartWatch(
                 session.name,
                 "",
@@ -730,10 +713,8 @@ class WeChatAdapter:
             )
             return False
 
-        # 2) 未读仍为 0（或未增长），但预览正文发生变化且不是机器人刚发出的回复
-        if not bodyChanged:
-            return False
-        if session.unread > baseUnread:
+        # 预览变化也可能来自群推送、草稿、撤回等。只有已打开页面能核实方向。
+        if not bodyChanged or session.unread != 0 or session.preview.startswith("[草稿]"):
             return False
         if self._matchesBotPreview(session.name, session.preview):
             return False
@@ -742,43 +723,27 @@ class WeChatAdapter:
         if extractPreviewSender(session.preview):
             return False
 
-        if session.unread == 0:
-            openPage = self.mainShows(session.name)
-            if openPage is None:
-                existing = self.findChatWindow(session.name)
-                if existing and not isMinimized(existing[0]):
-                    pageCtrl = findControl(existing[1], 0.2, AutomationId="chat_message_page")
-                    openPage = ChatPage(existing[1], pageCtrl, existing[0], False)
-            if openPage is not None:
-                ok, rows = openPage.messageItemsWithDirection(seconds=0.5)
-                if ok and rows:
-                    lastItem, direction, *_ = rows[-1]
-                    if direction != "self" or self._isBotMessage(session.name, lastItem.Name):
-                        return False
-                else:
-                    return False
-            self.baseline[session.name] = (0, session.preview)
-            self._startOrRestartWatch(
-                session.name,
-                previewBody(session.preview),
-                None,
-                "",
-                None,
-                f"你在手机上向「{session.name}」发出了消息",
-            )
+        openPage = self.mainShows(session.name)
+        if openPage is None:
+            existing = self.findChatWindow(session.name)
+            if existing and not isMinimized(existing[0]):
+                pageCtrl = findControl(existing[1], 0.2, AutomationId="chat_message_page")
+                openPage = ChatPage(existing[1], pageCtrl, existing[0], False)
+        if openPage is None:
             return False
-
-        if 0 < session.unread == baseUnread < 99:
-            self.baseline[session.name] = (session.unread, session.preview)
-            self._startOrRestartWatch(
-                session.name,
-                previewBody(session.preview),
-                None,
-                "",
-                None,
-                f"你在手机上回复了「{session.name}」",
-            )
+        ok, rows = openPage.messageItemsWithDirection(seconds=0.5)
+        if not ok or not rows or rows[-1][1] != "self":
             return False
+        latest = self._extractLatestSelf(openPage, rows)
+        if not latest or self._isExpectedSelf(session.name, *latest):
+            return False
+        if watch and watch.watchedSelf and not self._selfUpdatedSinceWatch(watch, *latest):
+            return False
+        self.baseline[session.name] = (0, session.preview)
+        self._startOrRestartWatch(
+            session.name, *latest, self._otherSnapshot(rows),
+            f"「{session.name}」出现新的己方消息", restarted=watch is not None,
+        )
         return False
 
     def _newUnreadDelta(self, session):
@@ -814,7 +779,6 @@ class WeChatAdapter:
         for item, direction, _, _ in rows:
             if direction != "other":
                 continue
-            text = (item.Name or "").strip()
             try:
                 rect = item.BoundingRectangle
             except Exception:
@@ -824,8 +788,9 @@ class WeChatAdapter:
                 if kind == "group" and lastCapture is not None
                 else None
             )
-            if item.ClassName == TextItemClass and text:
-                rawItems.append((text, (), avSig, False))
+            extractedText = extractUiaTextMessage(item)
+            if extractedText:
+                rawItems.append((extractedText, (), avSig, False))
                 continue
             if self.enableVision:
                 label = visualLabel(item)
@@ -873,10 +838,16 @@ class WeChatAdapter:
             return []
         self.warnedCapture = False
 
-        # 先核对整个可见聊天记录中的“上一句己方发言”是否为助手上一句 s
+        # 首次接管时，未读前的己方历史可能来自几天前。聊天时间分隔线只作近期证据。
         latestSelf = self._extractLatestSelf(page, rows)
+        firstSample = name not in self._sampledChats
+        if rows and rows[-1][1] in ("self", "other"):
+            self._sampledChats.add(name)
         if latestSelf is not None:
             selfText, selfTs, selfHash = latestSelf
+            recent = isinstance(selfTs, datetime) and selfTs >= datetime.now() - timedelta(seconds=self.phoneWatchSeconds)
+            if firstSample and rows[-1][1] == "other" and not recent:
+                self.acknowledgedSelf[name] = latestSelf
             if not self._isExpectedSelf(name, selfText, selfTs, selfHash):
                 self._startOrRestartWatch(
                     name,
@@ -900,6 +871,17 @@ class WeChatAdapter:
 
         return self._messagesFromRows(page, name, tail, kind, previewSender=previewSender)
 
+    def _releaseUnavailableWatch(self, conv, watch, reason):
+        watch.verifyFailures += 1
+        if watch.verifyFailures >= 2:
+            if watch.watchedSelf:
+                self.acknowledgedSelf[conv] = (watch.watchedSelf, watch.watchedSelfTs, watch.watchedSelfHash)
+            self.phoneWatches.pop(conv, None)
+            log(f"「{conv}」监测已满 {self.phoneWatchSeconds:g} 秒且{reason}，自动恢复接管。")
+            return True
+        watch.deadline = time.monotonic() + min(15.0, self.phoneWatchSeconds)
+        return False
+
     def _checkExpiredWatches(self, sessions, scanAllowed, epochGuard):
         """复核已到期的 2 分钟手机监测会话：若最新己方发言有更新则重启 2 分钟，否则恢复接管。"""
         now = time.monotonic()
@@ -912,6 +894,18 @@ class WeChatAdapter:
             if not epochGuard():
                 break
             session = next((s for s in sessions if s.name == conv), None)
+            inScope = self.allows(conv) and (
+                session is None or self.allows(conv, self.guessKind(session))
+            )
+            # 由未读清零触发的纯倒计时监测（watchedSelf 为空）或非白名单会话：绝不点开该会话消掉新未读
+            if not watch.watchedSelf or not inScope:
+                self.phoneWatches.pop(conv, None)
+                self._sampledChats.discard(conv)
+                if session is not None and session.unread == 0:
+                    self.baseline[conv] = (0, session.preview)
+                    self.phoneObservations[conv] = (0, session.preview)
+                log(f"「{conv}」触发的 {self.phoneWatchSeconds:g} 秒手机在线暂停已到期，恢复自动接管。")
+                continue
             scrolledSteps = 0
             self.botOpened[conv] = time.monotonic()
             prevFg = getForegroundWindow()
@@ -938,16 +932,15 @@ class WeChatAdapter:
                     self.botOpened.pop(conv, None)
                     if scrolledSteps > 0:
                         self._scrollSessionsToTop(topOrder, scrolledSteps)
-                    if watch.watchedSelf:
-                        self.acknowledgedSelf[conv] = (watch.watchedSelf, watch.watchedSelfTs, watch.watchedSelfHash)
-                    self.phoneWatches.pop(conv, None)
-                    log(f"「{conv}」监测已满 {self.phoneWatchSeconds:g} 秒且会话未活跃，恢复自动接管。")
+                    self._releaseUnavailableWatch(conv, watch, "会话已不在当前视野列表")
                     continue
                 try:
                     ok, rows = page.messageItemsWithDirection(seconds=1.0)
-                    if not ok:
-                        watch.deadline = time.monotonic() + min(15.0, self.phoneWatchSeconds)
+                    knownDirs = [r[1] for r in rows if r[1] in ("self", "other")]
+                    if not ok or not rows or not knownDirs:
+                        self._releaseUnavailableWatch(conv, watch, "暂时无法读取会话消息方向")
                         continue
+                    watch.verifyFailures = 0
                     latestSelf = self._extractLatestSelf(page, rows)
                     if latestSelf is not None and self._selfUpdatedSinceWatch(watch, *latestSelf):
                         self._startOrRestartWatch(
@@ -960,7 +953,8 @@ class WeChatAdapter:
                             restarted=True,
                         )
                         if session is not None:
-                            self.baseline[conv] = (session.unread, session.preview)
+                            self.baseline[conv] = (0, session.preview)
+                            self.phoneObservations[conv] = (0, session.preview)
                         continue
 
                     # 满 2 分钟未更新，确认恢复接管
@@ -973,6 +967,7 @@ class WeChatAdapter:
                     if session is not None:
                         # 刚刚已打开该会话，微信会将未读清零；记录基线为 0 并跳过旧快照防止短暂延迟重读
                         self.baseline[conv] = (0, session.preview)
+                        self.phoneObservations[conv] = (0, session.preview)
                         if session.unread > 0:
                             self.skipped[conv] = (session.unread, session.preview)
 
@@ -982,6 +977,7 @@ class WeChatAdapter:
                         rows
                         and rows[-1][1] == "other"
                         and otherSnap
+                        and (watch.otherSnapshot is not None or (session is not None and session.unread > 0))
                         and otherSnap != watch.otherSnapshot
                         and self.allows(conv)
                         and scanAllowed(conv)
@@ -1016,14 +1012,13 @@ class WeChatAdapter:
         for session in sessions:
             if not epochGuard():
                 break
-            if self._detectSessionPhoneActivity(session, now):
-                return [], None
+            self._detectSessionPhoneActivity(session, now)
+        if self.phoneWatches:
+            return [], None
 
         for session in sessions:
             if not epochGuard():
                 break
-            if session.name in self.phoneWatches:
-                continue
             delta, fromNew = self._newUnreadDelta(session)
             if delta <= 0:
                 self.skipped.pop(session.name, None)
@@ -1066,7 +1061,15 @@ class WeChatAdapter:
                     continue
                 try:
                     actual = "group" if page.isGroup() else "friend"
-                    if self.allows(session.name, actual):
+                    if (
+                        actual == "friend"
+                        and session.name not in self.privateNames
+                        and hasattr(page, "hasChatInput")
+                        and not page.hasChatInput()
+                    ):
+                        log(f"UIA 跳过：「{session.name}」无聊天输入框（可能为公众号/服务号）。")
+                        self.skipped[session.name] = signature
+                    elif self.allows(session.name, actual):
                         previewSender = extractPreviewSender(session.preview) if actual == "group" else ""
                         messages.extend(
                             self.readTail(
@@ -1078,8 +1081,10 @@ class WeChatAdapter:
                                 previewSender=previewSender,
                             )
                         )
+                    # 打开会话本身就会清未读。读取慢时不能依赖 8 秒的点击豁免窗口。
+                    self.phoneObservations[session.name] = (0, session.preview)
                     self.baseline[session.name] = (session.unread, session.preview)
-                    if self._phoneReason:
+                    if self.phoneWatches:
                         return [], openedMainName
                 finally:
                     if getattr(page, "isMainPage", lambda: False)():
@@ -1101,6 +1106,7 @@ class WeChatAdapter:
             self._nextScrollScan = 0.0
             if not self.replyExistingUnread:
                 self.baseline = {session.name: (session.unread, session.preview) for session in sessions}
+                self.phoneObservations.update(self.baseline)
                 existingUnread = sum(1 for session in sessions if session.unread > 0)
                 log(f"已记录未读基线（跳过接管前已有的 {existingUnread} 个未读会话），等待新消息。")
                 return messages
@@ -1108,13 +1114,23 @@ class WeChatAdapter:
             existingUnread = sum(1 for session in sessions if session.unread > 0)
             log(f"已开始接管，将一并检查当前视野内已有的 {existingUnread} 个未读会话。")
 
+        if time.monotonic() < self.replyResumeAt:
+            for session in sessions:
+                self._detectSessionPhoneActivity(session, time.monotonic())
+            return messages
+
         if self.phoneWatches:
+            for session in sessions:
+                self._detectSessionPhoneActivity(session, time.monotonic())
             messages.extend(self._checkExpiredWatches(sessions, scanAllowed, epochGuard))
-            if not epochGuard():
+            if self.phoneWatches:
+                return []
+            sessions = self.sessions() if epochGuard() else None
+            if not sessions:
                 return messages
 
         topMsgs, _ = self._scanSessionsBatch(sessions, scanAllowed, epochGuard, allowPark=True)
-        if self._phoneReason:
+        if self.phoneWatches:
             return []
         messages.extend(topMsgs)
         if messages or not epochGuard():
@@ -1147,7 +1163,7 @@ class WeChatAdapter:
                     pageMsgs, openedMain = self._scanSessionsBatch(unseen, scanAllowed, epochGuard, allowPark=False)
                     if openedMain:
                         pendingParkName = openedMain
-                    if self._phoneReason:
+                    if self.phoneWatches:
                         return []
                     if pageMsgs:
                         messages.extend(pageMsgs)
@@ -1162,10 +1178,10 @@ class WeChatAdapter:
 
     # ---------- 发送 ----------
 
-    def _hasUserRepliedInPage(self, page, conversation):
+    def _hasUserRepliedInPage(self, page, conversation, allowTrailingBotSelf=False):
         ok, rows = page.messageItemsWithDirection(seconds=1.0)
         if not ok or not rows:
-            return False
+            return True
         latestSelf = self._extractLatestSelf(page, rows)
         if latestSelf is not None:
             selfText, selfTs, selfHash = latestSelf
@@ -1179,7 +1195,10 @@ class WeChatAdapter:
                     f"发送前检测到「{conversation}」上一句己方发言不是助手所发",
                 )
                 return True
-        return False
+        lastKnown = next((r[1] for r in reversed(rows) if r[1] in ("self", "other")), "unknown")
+        if allowTrailingBotSelf and lastKnown == "self":
+            return False
+        return lastKnown != "other"
 
     def _waitCleared(self, value, seconds=0.5):
         deadline = time.monotonic() + seconds
@@ -1189,7 +1208,13 @@ class WeChatAdapter:
             time.sleep(0.05)
         return not (value.Value or "").strip()
 
-    def typeAndSend(self, page, text, epochGuard):
+    @staticmethod
+    def _inputMatches(actual, expected):
+        a = (actual or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        b = (expected or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        return bool(a) and a == b
+
+    def typeAndSend(self, page, text, epochGuard, conversation=None, allowTrailingBotSelf=False):
         """返回 (是否成功, 说明)。"""
         edit = findControl(page.control, 1.0, AutomationId="chat_input_field")
         if edit is None:
@@ -1210,7 +1235,17 @@ class WeChatAdapter:
             return False, "检测到键鼠输入"
 
         button = findControl(page.control, 1.0, ClassName="mmui::XOutlineButton", Name="发送")
-        if button and page.handle and epochGuard():
+        def canSubmit():
+            if not epochGuard() or not self._inputMatches(value.Value, text):
+                return False
+            if self.phoneWatches or (
+                conversation is not None
+                and self._hasUserRepliedInPage(page, conversation, allowTrailingBotSelf=allowTrailingBotSelf)
+            ):
+                return False
+            return epochGuard() and self._inputMatches(value.Value, text)
+
+        if button and page.handle and canSubmit():
             center = self._centerOf(button)
             if center:
                 postClick(page.handle, *center)
@@ -1218,12 +1253,12 @@ class WeChatAdapter:
                     return True, "已通过“发送”按钮 PostMessage 发送"
 
         invoke = button.GetPattern(uia.PatternId.InvokePattern) if button else None
-        if invoke and epochGuard():
+        if invoke and canSubmit():
             invoke.Invoke(waitTime=0)
             if self._waitCleared(value):
                 return True, "已通过“发送”按钮 Invoke 发送"
 
-        if page.handle and epochGuard():
+        if page.handle and canSubmit():
             try:
                 edit.SetFocus()
             except Exception:
@@ -1231,13 +1266,20 @@ class WeChatAdapter:
             pressEnter(page.handle)
             if self._waitCleared(value):
                 return True, "已通过回车发送"
-        if epochGuard():
+        if self._inputMatches(value.Value, text):
             value.SetValue("", waitTime=0)
-        return False, "尝试发送按钮和回车后输入框仍有内容，已清空"
+        return False, "未能确认仍可发送或消息已提交"
 
     def send(self, conversation, reply, epochGuard):
         self._syncEpoch(epochGuard)
+        if self.phoneWatches or not epochGuard():
+            return False
         sessions = self.sessions() or []
+        if self.baseline is not None:
+            for entry in sessions:
+                self._detectSessionPhoneActivity(entry, time.monotonic())
+            if self.phoneWatches:
+                return False
         topOrder = [s.name for s in sessions]
         session = next((entry for entry in sessions if entry.name == conversation), None)
         scrolledSteps = 0
@@ -1269,33 +1311,42 @@ class WeChatAdapter:
                 log("发送前没能打开会话。")
                 return False
             try:
-                if self._hasUserRepliedInPage(page, conversation):
+                allowTrailingBotSelf = conversation in self._stashedAfterBotSend
+                self._stashedAfterBotSend.discard(conversation)
+                if self._hasUserRepliedInPage(page, conversation, allowTrailingBotSelf=allowTrailingBotSelf):
                     return False
+                stashedFollowUp = False
                 if session and session.unread > 0 and self.baseline is not None:
                     delta, fromNew = self._newUnreadDelta(session)
                     if delta > 0:
                         actual = "group" if page.isGroup() else "friend"
                         previewSender = extractPreviewSender(session.preview) if actual == "group" else ""
-                        self.stash.extend(
-                            self.readTail(
-                                page,
-                                conversation,
-                                delta,
-                                actual,
-                                fromNewSession=fromNew,
-                                previewSender=previewSender,
-                            )
+                        extraMsgs = self.readTail(
+                            page,
+                            conversation,
+                            delta,
+                            actual,
+                            fromNewSession=fromNew,
+                            previewSender=previewSender,
                         )
+                        if extraMsgs:
+                            self.stash.extend(extraMsgs)
+                            stashedFollowUp = True
                     self.baseline[conversation] = (session.unread, session.preview)
-                    if self._phoneReason:
+                    if self.phoneWatches:
                         return False
-                sent, reason = self.typeAndSend(page, reply, epochGuard)
+                sent, reason = self.typeAndSend(
+                    page, reply, epochGuard, conversation, allowTrailingBotSelf=allowTrailingBotSelf
+                )
                 if sent:
+                    if stashedFollowUp:
+                        self._stashedAfterBotSend.add(conversation)
                     cleaned = reply.strip()
                     self.recordBotReply(conversation, cleaned)
                     self.botSentAt[conversation] = time.monotonic()
                     if self.baseline is not None:
                         self.baseline[conversation] = (0, cleaned)
+                    self.phoneObservations[conversation] = (0, cleaned)
                 else:
                     log(f"发送未完成：{reason}。")
                 return sent

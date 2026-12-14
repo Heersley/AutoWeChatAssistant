@@ -36,6 +36,10 @@ class ContactProfile:
         return bool(self.relation or self.style or self.notes)
 
 
+def _jsonDigest(rawBytes):
+    return hashlib.sha256(rawBytes.replace(b"\r\n", b"\n")).hexdigest()
+
+
 class MemoryDB:
     def __init__(self, path=None, jsonPath=None):
         self.path = Path(path) if path else defaultDbPath
@@ -47,7 +51,15 @@ class MemoryDB:
             self.jsonPath = self.path.with_name("profiles.json")
         self._initSchema()
         if self.jsonPath and self.jsonPath.exists():
-            self.importFromJsonFile(self.jsonPath)
+            try:
+                digest = _jsonDigest(self.jsonPath.read_bytes())
+            except OSError:
+                digest = ""
+            lastDigest = self._getMeta("last_local_profiles_sha256")
+            if not digest or digest != lastDigest:
+                self.importFromJsonFile(self.jsonPath)
+                if digest:
+                    self._setMeta("last_local_profiles_sha256", digest)
 
     @contextmanager
     def _connect(self):
@@ -81,8 +93,28 @@ class MemoryDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_messages_conv_id
                     ON messages (conversation, id);
+                CREATE TABLE IF NOT EXISTS sync_meta (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
+
+    def _getMeta(self, key):
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM sync_meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else ""
+
+    def _setMeta(self, key, value):
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO sync_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, str(value or "")),
+            )
+
+    def _profileCount(self):
+        with self._connect() as conn:
+            return conn.execute("SELECT COUNT(*) FROM profiles").fetchone()[0]
 
     # ---------- 人物/群聊画像 ----------
 
@@ -192,9 +224,12 @@ class MemoryDB:
             return
         data = self.exportProfilesDict()
         text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        raw = text.encode("utf-8")
         tmp = dest.with_suffix(dest.suffix + ".tmp")
-        tmp.write_bytes(text.encode("utf-8"))
+        tmp.write_bytes(raw)
         os.replace(tmp, dest)
+        if self.jsonPath and dest.resolve() == self.jsonPath.resolve():
+            self._setMeta("last_local_profiles_sha256", _jsonDigest(raw))
 
     def importFromDict(self, mapping, replaceAll=False, mirror=False):
         """将 {会话名: {relation, style, notes, updated_at}} 同步写入 SQLite。"""
